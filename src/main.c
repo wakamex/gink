@@ -1759,15 +1759,33 @@ static void stop_sound(app *a);
 // A video in its message: its first frame until it is clicked, then playing in place, with a bar
 // along its foot that shows how far it has got and that a click moves. A click on the picture
 // plays or pauses; one video plays at a time, and playing one stops a voice note.
+// A file's name, or "file" for one sent without (a phone's photo is), with an extension from its
+// media type when the name has none, so that the system knows what opens it.
+static void file_name(const held_file *f, char *out, size_t size) {
+    static const char *const known[][2] = {
+        { "image/jpeg", "jpg" }, { "image/png", "png" }, { "image/gif", "gif" }, { "image/webp", "webp" }, { "image/heic", "heic" },
+        { "video/mp4", "mp4" }, { "video/quicktime", "mov" }, { "audio/aac", "aac" }, { "audio/mpeg", "mp3" }, { "audio/ogg", "ogg" },
+        { "audio/mp4", "m4a" }, { "application/pdf", "pdf" }, { "text/plain", "txt" },
+    };
+    snprintf(out, size, "%s", f->name[0] ? f->name : "file");
+    for (char *c = out; *c; c++)
+        if (strchr("/\\:*?\"<>|", *c)) *c = '_';
+    if (strchr(out, '.')) return;
+    for (size_t i = 0; i < SDL_arraysize(known); i++)
+        if (!SDL_strcasecmp(f->type, known[i][0])) {
+            size_t n = strlen(out);
+            snprintf(out + n, size - n, ".%s", known[i][1]);
+            return;
+        }
+}
+
 // Hands a copy of a file to the program the system opens such files with.
-static void open_file(app *a, int64_t id, const char *named) {
+static void open_file(app *a, const held_file *f) {
     if (!a->opened[0]) return;
     char path[1400], name[256];
-    snprintf(name, sizeof name, "%s", named[0] ? named : "file");
-    for (char *c = name; *c; c++)
-        if (strchr("/\\:*?\"<>|", *c)) *c = '_';
-    snprintf(path, sizeof path, "%s%lld-%s", a->opened, (long long)id, name);
-    if (gsc_attachment_save(a->core, id, path)) SDL_OpenURL(path);
+    file_name(f, name, sizeof name);
+    snprintf(path, sizeof path, "%s%lld-%s", a->opened, (long long)f->id, name);
+    if (gsc_attachment_save(a->core, f->id, path)) SDL_OpenURL(path);
 }
 
 // A video in `at`: in a message (`big` false) its still, which a click opens whole; opened, the
@@ -1821,7 +1839,7 @@ static void movie_frame(app *a, gs_ui *ui, const held_file *f, gs_rect at, bool 
     a->to_play = a->to_play && !big;
     if (!big && !a->menu_open && gs_ui_clicked(ui, at)) {
         a->viewing = f->id, a->to_play = true;
-        snprintf(a->viewing_name, sizeof a->viewing_name, "%s", f->name);
+        file_name(f, a->viewing_name, sizeof a->viewing_name);
         return;
     }
     if (!big || (!start && (a->menu_open || !gs_ui_clicked(ui, at)))) return;
@@ -1905,7 +1923,7 @@ static void picture_tile(app *a, gs_ui *ui, const held_file *f, gs_rect at) {
     if (moving) gif_frame(a, ui, moving, at);
     else if (t) gs_ui_texture(ui, at, t, NULL);
     else gs_ui_fill(ui, at, gs_ui_style_of(ui)->raised);
-    if (gs_ui_clicked(ui, at) && !a->menu_open) a->viewing = f->id, snprintf(a->viewing_name, sizeof a->viewing_name, "%s", f->name);
+    if (gs_ui_clicked(ui, at) && !a->menu_open) a->viewing = f->id, file_name(f, a->viewing_name, sizeof a->viewing_name);
 }
 
 // A message's files, from the top of *row down: its pictures two to a row, with nothing under them
@@ -1956,7 +1974,7 @@ static void files_rows(app *a, gs_ui *ui, const gsc_message *m, gs_rect *row) {
             // Open hands a copy to the program the system opens such files with.
             gs_rect open = gs_cut_right(&line, 64);
             open.y += 3, open.h -= 6;
-            if (gs_ui_button(ui, open, "Open")) open_file(a, f->id, f->name);
+            if (gs_ui_button(ui, open, "Open")) open_file(a, f);
             gs_cut_right(&line, 8);
         }
         clipped_text(a, ui, line, label, s->small_px, f->state == GSC_ATTACHMENT_FAILED ? s->warning : s->muted);
@@ -2192,7 +2210,9 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         gs_cut_right(&bar, 8);
         if (gs_ui_button(ui, gs_cut_right(&bar, 72), "Save")) SDL_ShowSaveFileDialog(chose_save, (void *)(intptr_t)a->viewing, a->window, NULL, 0, a->viewing_name[0] ? a->viewing_name : NULL);
         gs_cut_right(&bar, 8);
-        if (gs_ui_button(ui, gs_cut_right(&bar, 72), "Open")) open_file(a, a->viewing, a->viewing_name);
+        if (gs_ui_button(ui, gs_cut_right(&bar, 72), "Open"))
+            for (int i = 0; i < a->nfiles; i++)
+                if (a->files[i].id == a->viewing) open_file(a, &a->files[i]);
         // A video plays whole and fitted, as large as there is room for; closed, it stops.
         const held_file *film = NULL;
         for (int i = 0; i < a->nfiles && !film; i++)
