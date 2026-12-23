@@ -1343,8 +1343,10 @@ impl Db {
     }
 
     /// When the account's next message disappears, if any is waiting to.
+    /// (the + keeps SQLite on the index of messages that disappear, where it would otherwise go
+    /// through every message of the account; this and the one below run after each message)
     pub async fn next_expiry(&self, account: i64) -> sqlx::Result<Option<i64>> {
-        sqlx::query_scalar("SELECT MIN(expires_ms) FROM messages WHERE expires_ms IS NOT NULL AND conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)")
+        sqlx::query_scalar("SELECT MIN(expires_ms) FROM messages WHERE expires_ms IS NOT NULL AND +conversation_id IN (SELECT id FROM conversations WHERE account_id = ?)")
             .bind(account)
             .fetch_one(&self.0)
             .await
@@ -1352,7 +1354,7 @@ impl Db {
 
     /// Removes the account's messages whose time has come. Returns the conversations changed.
     pub async fn remove_expired(&self, account: i64, now_ms: i64) -> sqlx::Result<Vec<i64>> {
-        let rows = sqlx::query("DELETE FROM messages WHERE expires_ms <= ?2 AND conversation_id IN (SELECT id FROM conversations WHERE account_id = ?1) RETURNING conversation_id")
+        let rows = sqlx::query("DELETE FROM messages WHERE expires_ms <= ?2 AND +conversation_id IN (SELECT id FROM conversations WHERE account_id = ?1) RETURNING conversation_id")
             .bind(account)
             .bind(now_ms)
             .fetch_all(&self.0)
