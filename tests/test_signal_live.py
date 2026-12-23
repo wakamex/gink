@@ -320,7 +320,8 @@ class SignalLive(unittest.TestCase):
         done = subprocess.run(["uv", "run", "-q", "--with", "sqlcipher3-binary", "python", "tests/forget_session.py", DATA, peer_id], capture_output=True, text=True)
         self.assertGreaterEqual(int(done.stdout.strip() or 0), 1, f"no session with the peer was deleted: {done.stderr}")
         driver = self.online()
-        rpc(self.peer_socket, "send", {"recipient": [self.account], "message": f"gsignal test {uuid.uuid4().hex[:12]}"})
+        lost = f"gsignal test {uuid.uuid4().hex[:12]}"
+        rpc(self.peer_socket, "send", {"recipient": [self.account], "message": lost})
         self.assertIsNotNone(driver.wait(rf"^message in {re.escape(title)} \| .* \| A message from .* could not be decrypted\.$", 30), "the undecryptable message was not noted")
         self.assertIsNotNone(driver.wait(r"^account \d+ online .* undecryptable=1 ", 5), "the account's count of undecryptable messages did not rise")
         # gsignal starts a new session at once; the peer's daemon needs a moment to receive it.
@@ -329,6 +330,8 @@ class SignalLive(unittest.TestCase):
         text = f"gsignal test {uuid.uuid4().hex[:12]}"
         rpc(self.peer_socket, "send", {"recipient": [self.account], "message": text})
         self.assertIsNotNone(driver.wait(rf"^message in .* \| {re.escape(text)}$", 30), "the peer's next message did not arrive")
+        # gsignal asked the peer for the message it could not decrypt, and the peer sent it again.
+        self.assertIsNotNone(driver.wait(rf"^message in .* \| {re.escape(lost)}$", 30), "the message that could not be decrypted was not sent again")
 
     @unittest.skipUnless(REPAIR, "set GINK_LIVE_REPAIR=1 to spend one of the service's key fetches")
     def test_15_reset_the_user_asks_for_leaves_the_conversation_working(self):

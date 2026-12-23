@@ -11,9 +11,8 @@ pub enum Received {
     /// The contacts the primary device sent were read; `whole` when all of them were saved.
     Contacts { whole: bool },
 
-    /// A message from this person's device, sent at `timestamp`, could not be decrypted. A new
-    /// session with them may mend it, after which they can be asked for the message again.
-    DecryptionError { sender: ServiceId, device: libsignal_service::protocol::DeviceId, timestamp: u64 },
+    /// A message could not be decrypted, though who sent it is known. They can be asked for it again.
+    DecryptionError(Box<libsignal_service::cipher::DecryptionFailure>),
 
     /// The sender could not decrypt the message this account sent at `timestamp`, and asks for it
     /// again.

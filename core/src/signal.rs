@@ -6,6 +6,7 @@ use std::time::Duration;
 use futures::channel::oneshot;
 use futures::{StreamExt, future, pin_mut};
 use signal_client::Manager;
+use signal_client::libsignal_service::cipher::DecryptionFailure;
 use signal_client::libsignal_service::configuration::SignalServers;
 use signal_client::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
 use signal_client::libsignal_service::prelude::{ProtobufMessage, Uuid};
@@ -288,11 +289,11 @@ async fn session(shared: &Arc<Shared>, account: i64, device_name: &str, commands
                     }
                     shared.update(account, |s| s.last_received_ms = now_ms());
                 }
-                Some(Received::DecryptionError { sender, device, timestamp }) => {
+                Some(Received::DecryptionError(failure)) => {
                     watch.at("mending a session");
                     shared.update(account, |s| (s.undecryptable, s.last_received_ms) = (s.undecryptable + 1, now_ms()));
                     let _held = sessions.lock().await;
-                    let result = undecryptable(shared, account, &mut client, &sender, device, timestamp).await;
+                    let result = undecryptable(shared, account, &mut client, &failure).await;
                     shared.update(account, |s| s.error = result.err().unwrap_or_default());
                 }
                 Some(Received::RetryRequest { sender, timestamp }) => {
@@ -1264,26 +1265,27 @@ async fn repair(shared: &Arc<Shared>, account: i64, client: &mut Client, person:
 }
 
 /// A message from this person could not be decrypted: says so where the message would have been,
-/// and starts a new session so their next one can be.
-async fn undecryptable(shared: &Arc<Shared>, account: i64, client: &mut Client, person: &ServiceId, device: DeviceId, sent_ms: u64) -> Result<(), String> {
+/// starts a new session so their next one can be, and asks them for the message again.
+async fn undecryptable(shared: &Arc<Shared>, account: i64, client: &mut Client, failure: &DecryptionFailure) -> Result<(), String> {
+    let (person, sent_ms) = (&failure.sender, failure.timestamp);
     notice(shared, account, client, person, UNDECRYPTABLE, "A message from {} could not be decrypted.", now_ms()).await?;
     let mended = repair(shared, account, client, person).await;
     if let Err(error) = &mended {
         crate::log::line(&format!("account {account}: a new session could not be started: {error}"));
     }
-    mended?;
-    // With a session that works again, the sender is asked to send that message once more; their
-    // program keeps what it sent for a day for this. Each message is asked for once, so that one
-    // that fails again does not set the two programs asking and sending for ever.
+    // The sender is asked to send that message once more, whether or not a new session could be
+    // started here: the request does not need one, and has their program start one if the old one is
+    // still in use there. Their program keeps what it sent for a day for this. Each message is asked
+    // for once, so that one that fails again does not set the two programs asking and sending for ever.
     static ASKED: std::sync::Mutex<Vec<(String, u64)>> = std::sync::Mutex::new(Vec::new());
     let key = (person.service_id_string(), sent_ms);
     if sent_ms == 0 || !matches!(person, ServiceId::Aci(_)) || ASKED.lock().unwrap().contains(&key) {
-        return Ok(());
+        return mended;
     }
     ASKED.lock().unwrap().push(key);
-    let asked = client.send_retry_request(person, sent_ms, device).await.map_err(text);
+    let asked = client.send_retry_request(failure).await.map_err(text);
     crate::log::line(&format!("account {account}: asked for the message sent at {sent_ms} again: {}", asked.as_ref().err().map_or("sent", |e| e.as_str())));
-    asked
+    asked.and(mended)
 }
 
 /// This person could not decrypt what the account sent at `sent_ms`: starts a new session, when

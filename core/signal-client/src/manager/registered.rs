@@ -10,7 +10,7 @@ use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
-    cipher::{self, SealedSenderDecryptionError},
+    cipher::{self, DecryptionFailure},
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
@@ -474,6 +474,15 @@ impl<S: Store> Manager<S, Registered> {
             }
         }
         Ok(Some(read))
+    }
+
+    /// What sends to a person without telling the service who sends, when their profile key is known.
+    async fn unidentified_access(&self, recipient: &ServiceId) -> Result<Option<UnidentifiedAccess>, Error<S::Error>> {
+        let certificate = self.sender_certificate().await?;
+        Ok(self.store.profile_key(recipient).await?.map(|profile_key| UnidentifiedAccess {
+            key: profile_key.derive_access_key().to_vec(),
+            certificate,
+        }))
     }
 
     async fn sender_certificate(&self) -> Result<SenderCertificate, Error<S::Error>> {
@@ -1255,22 +1264,17 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                                 // A message that came before comes again when the connection was lost
                                 // before the service heard that it had arrived. Nothing is wrong with
-                                // the session, so nothing is said or mended.
-                                Err(error) if came_before(&error) => {
-                                    let sender = match &error {
-                                        ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError { sender: Some(sender), .. }) => sender.to_string(),
-                                        _ => "unknown".to_owned(),
-                                    };
-                                    warn!(%error, %sender, sent, "a message that came before was left");
+                                // the session, so nothing is said or mended. (The library's line in
+                                // the log says from whom it was.)
+                                Err(ServiceError::SignalProtocolError(error @ SignalProtocolError::DuplicatedMessage(..))) => {
+                                    warn!(%error, sent, "a message that came before was left");
+                                }
+                                Err(ServiceError::DecryptionFailed(failure)) => {
+                                    error!(?failure, "a message could not be decrypted");
+                                    return Some((Received::DecryptionError(failure), state));
                                 }
                                 Err(error) => {
                                     error!(%error, "error opening envelope, message will be skipped!");
-                                    if let libsignal_service::prelude::ServiceError::SealedSenderDecryptionError(libsignal_service::cipher::SealedSenderDecryptionError { sender: Some(sender), .. }) = &error {
-                                        let device = sender.device_id();
-                                        if let Some(sender) = ServiceId::parse_from_service_id_string(sender.name()) {
-                                            return Some((Received::DecryptionError { sender, device, timestamp: sent }, state));
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -1385,15 +1389,7 @@ impl<S: Store> Manager<S, Registered> {
 
         self.restore_thread_timer(&thread, &mut content_body).await;
 
-        let sender_certificate = self.sender_certificate().await?;
-        let unidentified_access = self
-            .store
-            .profile_key(&recipient)
-            .await?
-            .map(|profile_key| UnidentifiedAccess {
-                key: profile_key.derive_access_key().to_vec(),
-                certificate: sender_certificate.clone(),
-            });
+        let unidentified_access = self.unidentified_access(&recipient).await?;
 
         // we need to put our profile key in DataMessage
         if let ContentBody::DataMessage(message) = &mut content_body {
@@ -1742,18 +1738,14 @@ impl<S: Store> Manager<S, Registered> {
         Ok(())
     }
 
-    /// Asks a person to send again the message they sent at `timestamp` from `device`, which
-    /// could not be decrypted here. It goes through the session with them, so that session has to
-    /// work: after a failure in it, start a new one first.
-    pub async fn send_retry_request(
-        &mut self,
-        recipient: &ServiceId,
-        timestamp: u64,
-        device: DeviceId,
-    ) -> Result<(), Error<S::Error>> {
+    /// Asks the sender of a message that could not be decrypted to send it again. The request is not
+    /// encrypted with the session, so it arrives when that is broken, and names the session's key,
+    /// by which their program knows whether to start a new one.
+    pub async fn send_retry_request(&mut self, failure: &DecryptionFailure) -> Result<(), Error<S::Error>> {
+        let unidentified_access = self.unidentified_access(&failure.sender).await?;
         let mut sender = self.new_message_sender().await?;
         sender
-            .send_sender_key_decryption_error_message(recipient, None, timestamp, device)
+            .send_retry_request(&failure.sender, unidentified_access.as_ref(), failure.retry_request.clone(), failure.group_id.as_deref())
             .await?;
         Ok(())
     }
@@ -1983,16 +1975,6 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
         }
         _ => (),
     }
-}
-
-/// Whether a message was not decrypted because its key was used before: it is a second copy of one
-/// that was.
-fn came_before(error: &ServiceError) -> bool {
-    matches!(
-        error,
-        ServiceError::SignalProtocolError(SignalProtocolError::DuplicatedMessage(..))
-            | ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError { inner: SignalProtocolError::DuplicatedMessage(..), .. })
-    )
 }
 
 async fn upsert_group<S: Store>(
@@ -2481,21 +2463,6 @@ fn read_contacts(plaintext: Vec<u8>) -> Vec<libsignal_service::models::Contact> 
         }
     }
     read
-}
-
-#[cfg(test)]
-mod receive_tests {
-    use super::*;
-
-    #[test]
-    fn only_a_second_copy_is_taken_for_one() {
-        let sealed = |inner| ServiceError::from(SealedSenderDecryptionError { inner, sender: None });
-        assert!(came_before(&SignalProtocolError::DuplicatedMessage(4, 3).into()));
-        assert!(came_before(&sealed(SignalProtocolError::DuplicatedMessage(4, 3))));
-        let broken = || SignalProtocolError::InvalidMessage(libsignal_service::protocol::CiphertextMessageType::Whisper, "decryption failed".into());
-        assert!(!came_before(&broken().into()));
-        assert!(!came_before(&sealed(broken())));
-    }
 }
 
 #[cfg(test)]
