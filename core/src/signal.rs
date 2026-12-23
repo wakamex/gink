@@ -1287,11 +1287,11 @@ async fn undecryptable(shared: &Arc<Shared>, account: i64, client: &mut Client, 
 }
 
 /// This person could not decrypt what the account sent at `sent_ms`: starts a new session, when
-/// one may be started, and sends it to them again as it was, whatever it was: a message, an edit, a
-/// reaction or a deletion, in a group or not.
+/// one may be started, and, if it was sent to them, sends it to them again as it was, whatever it
+/// was: a message, an edit, a reaction or a deletion, in a group or not.
 async fn send_again(shared: &Arc<Shared>, account: i64, client: &mut Client, person: &ServiceId, sent_ms: i64) -> Result<(), String> {
     let repaired = repair(shared, account, client, person).await;
-    let Some((form, content)) = shared.db.sent(account, sent_ms).await.map_err(text)? else { return repaired };
+    let Some((form, content)) = shared.db.sent(account, sent_ms, &person.service_id_string()).await.map_err(text)? else { return repaired };
     let body: ContentBody = match form {
         SENT_EDIT => EditMessage::decode(&content[..]).map_err(text)?.into(),
         _ => DataMessage::decode(&content[..]).map_err(text)?.into(),
@@ -1325,7 +1325,16 @@ async fn send(shared: &Arc<Shared>, account: i64, client: &mut Client, key: &str
         _ => None,
     };
     if let Some((form, content)) = noted {
-        shared.db.log_sent(account, sent_ms, form, &content, sent_ms - RESEND_WITHIN_MS).await.map_err(text)?;
+        // (a group's members as they are now: someone who joins later was not sent it)
+        let recipients: Vec<String> = if kind == GROUP {
+            let master_key: [u8; 32] = hex::decode(key).ok().and_then(|k| k.try_into().ok()).ok_or("not a group")?;
+            let group = client.store().group(master_key).await.map_err(text)?;
+            let own = client.registration_data().service_ids.aci;
+            group.map(|g| g.members.iter().filter(|m| Uuid::from(m.aci) != own).map(|m| ServiceId::Aci(m.aci).service_id_string()).collect()).unwrap_or_default()
+        } else {
+            vec![key.to_owned()]
+        };
+        shared.db.log_sent(account, sent_ms, form, &content, &recipients, sent_ms - RESEND_WITHIN_MS).await.map_err(text)?;
     }
     if kind == GROUP {
         return client.send_message_to_group(&hex::decode(key).map_err(text)?, body, sent_ms as u64).await.map_err(text);

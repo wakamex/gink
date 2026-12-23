@@ -10,13 +10,13 @@ use libsignal_service::protocol::{ProtocolAddress, SessionStore};
 use libsignal_service::provisioning::ProvisioningSecrets;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
-    cipher,
+    cipher::{self, SealedSenderDecryptionError},
     configuration::{ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
     messagepipe::{Incoming, MessagePipe, ServiceCredentials},
-    prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, Uuid},
+    prelude::{phonenumber::PhoneNumber, MessageSenderError, ProtobufMessage, ServiceError, Uuid},
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
@@ -27,7 +27,8 @@ use libsignal_service::{
         Verified,
     },
     protocol::{
-        Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind, Username,
+        Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
+        SignalProtocolError, Username,
     },
     provisioning::ProvisioningError,
     push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
@@ -915,6 +916,7 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_pni: ServiceCipher<PniStore>,
             groups_manager: GroupsManager<InMemoryCredentialsCache>,
             service_ids: ServiceIds,
+            device_id: DeviceId,
             message_sender: MessageSender<AciStore>,
             account_entropy_pool: Option<AccountEntropyPool>,
             registration_type: RegistrationType,
@@ -967,6 +969,7 @@ impl<S: Store> Manager<S, Registered> {
             service_cipher_pni: self.new_service_cipher_pni(),
             groups_manager: Box::pin(self.groups_manager()).await?,
             service_ids: self.state.data.service_ids.clone(),
+            device_id: self.state.device_id(),
             message_sender: self.new_message_sender().await?,
             account_entropy_pool: self.account_entropy_pool().await?,
             registration_type: self.registration_type(),
@@ -1053,6 +1056,11 @@ impl<S: Store> Manager<S, Registered> {
                                             error = ?e,
                                             "the sender could not decrypt a message"
                                         );
+                                        // (a request reaches all of the account's devices, and is for the
+                                        // one that sent the message)
+                                        if e.device_id() != u32::from(state.device_id) {
+                                            continue;
+                                        }
                                         return Some((
                                             Received::RetryRequest {
                                                 sender: content.metadata.sender,
@@ -1244,6 +1252,16 @@ impl<S: Store> Manager<S, Registered> {
                                 }
                                 Ok(None) => {
                                     debug!("empty envelope, message will be skipped!")
+                                }
+                                // A message that came before comes again when the connection was lost
+                                // before the service heard that it had arrived. Nothing is wrong with
+                                // the session, so nothing is said or mended.
+                                Err(error) if came_before(&error) => {
+                                    let sender = match &error {
+                                        ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError { sender: Some(sender), .. }) => sender.to_string(),
+                                        _ => "unknown".to_owned(),
+                                    };
+                                    warn!(%error, %sender, sent, "a message that came before was left");
                                 }
                                 Err(error) => {
                                     error!(%error, "error opening envelope, message will be skipped!");
@@ -1967,6 +1985,16 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
     }
 }
 
+/// Whether a message was not decrypted because its key was used before: it is a second copy of one
+/// that was.
+fn came_before(error: &ServiceError) -> bool {
+    matches!(
+        error,
+        ServiceError::SignalProtocolError(SignalProtocolError::DuplicatedMessage(..))
+            | ServiceError::SealedSenderDecryptionError(SealedSenderDecryptionError { inner: SignalProtocolError::DuplicatedMessage(..), .. })
+    )
+}
+
 async fn upsert_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
@@ -2453,6 +2481,21 @@ fn read_contacts(plaintext: Vec<u8>) -> Vec<libsignal_service::models::Contact> 
         }
     }
     read
+}
+
+#[cfg(test)]
+mod receive_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_second_copy_is_taken_for_one() {
+        let sealed = |inner| ServiceError::from(SealedSenderDecryptionError { inner, sender: None });
+        assert!(came_before(&SignalProtocolError::DuplicatedMessage(4, 3).into()));
+        assert!(came_before(&sealed(SignalProtocolError::DuplicatedMessage(4, 3))));
+        let broken = || SignalProtocolError::InvalidMessage(libsignal_service::protocol::CiphertextMessageType::Whisper, "decryption failed".into());
+        assert!(!came_before(&broken().into()));
+        assert!(!came_before(&sealed(broken())));
+    }
 }
 
 #[cfg(test)]

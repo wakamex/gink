@@ -238,6 +238,9 @@ UPDATE accounts SET storage_version = NULL;
     // What this device sent came back at the next start as a message received under the account's
     // own key, kept beside the one held as sent.
     "DELETE FROM messages WHERE outgoing = 0 AND kind = 0 AND sender != '' AND sender IN (SELECT self_key FROM accounts WHERE self_key IS NOT NULL);",
+    // Whom each thing the account sent went to, one key to a line: it is sent again to them alone.
+    // What was noted before says nobody.
+    "ALTER TABLE sent_log ADD COLUMN recipients TEXT NOT NULL DEFAULT '';",
 ];
 
 pub struct Account {
@@ -1325,17 +1328,18 @@ impl Db {
         Ok(())
     }
 
-    /// Notes what the account sends at `sent_ms`, and forgets what it sent before `keep_from_ms`.
-    pub async fn log_sent(&self, account: i64, sent_ms: i64, form: i64, content: &[u8], keep_from_ms: i64) -> sqlx::Result<()> {
+    /// Notes what the account sends at `sent_ms` and to whom, by their keys, and forgets what it
+    /// sent before `keep_from_ms`.
+    pub async fn log_sent(&self, account: i64, sent_ms: i64, form: i64, content: &[u8], recipients: &[String], keep_from_ms: i64) -> sqlx::Result<()> {
         sqlx::query("DELETE FROM sent_log WHERE account_id = ? AND sent_ms < ?").bind(account).bind(keep_from_ms).execute(&self.0).await?;
-        sqlx::query("INSERT OR REPLACE INTO sent_log (account_id, sent_ms, form, content) VALUES (?, ?, ?, ?)").bind(account).bind(sent_ms).bind(form).bind(content).execute(&self.0).await?;
+        sqlx::query("INSERT OR REPLACE INTO sent_log (account_id, sent_ms, form, content, recipients) VALUES (?, ?, ?, ?, ?)").bind(account).bind(sent_ms).bind(form).bind(content).bind(recipients.join("\n")).execute(&self.0).await?;
         Ok(())
     }
 
-    /// (form, content) of what the account sent at this time, while it is still noted.
-    pub async fn sent(&self, account: i64, sent_ms: i64) -> sqlx::Result<Option<(i64, Vec<u8>)>> {
-        let row = sqlx::query("SELECT form, content FROM sent_log WHERE account_id = ? AND sent_ms = ?").bind(account).bind(sent_ms).fetch_optional(&self.0).await?;
-        Ok(row.map(|r| (r.get(0), r.get(1))))
+    /// (form, content) of what the account sent this person at this time, while it is still noted.
+    pub async fn sent(&self, account: i64, sent_ms: i64, person: &str) -> sqlx::Result<Option<(i64, Vec<u8>)>> {
+        let row = sqlx::query("SELECT form, content, recipients FROM sent_log WHERE account_id = ? AND sent_ms = ?").bind(account).bind(sent_ms).fetch_optional(&self.0).await?;
+        Ok(row.filter(|r| r.get::<&str, _>(2).lines().any(|key| key == person)).map(|r| (r.get(0), r.get(1))))
     }
 
     /// When the account's next message disappears, if any is waiting to.
@@ -1363,6 +1367,29 @@ impl Db {
 #[cfg(test)]
 mod tests {
     use super::Db;
+
+    #[test]
+    fn what_was_sent_is_given_again_only_to_those_it_went_to() {
+        let dir = std::env::temp_dir().join(format!("gsignal-db-test-sent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = Db::open(&dir.join("test.db"), &[7; 32]).await.unwrap();
+            let account = db.add_account("signal", "test").await.unwrap();
+            db.log_sent(account, 1000, 0, b"to ann", &["ann".into()], 0).await.unwrap();
+            db.log_sent(account, 2000, 1, b"to both", &["ann".into(), "bob".into()], 0).await.unwrap();
+            db.log_sent(account, 3000, 0, b"to nobody known", &[], 0).await.unwrap();
+            assert_eq!(db.sent(account, 1000, "ann").await.unwrap(), Some((0, b"to ann".to_vec())));
+            assert_eq!(db.sent(account, 1000, "bob").await.unwrap(), None);
+            assert_eq!(db.sent(account, 2000, "bob").await.unwrap(), Some((1, b"to both".to_vec())));
+            for person in ["", "an", "ann\nbob", "eve"] {
+                for sent_ms in [1000, 2000, 3000] {
+                    assert_eq!(db.sent(account, sent_ms, person).await.unwrap(), None);
+                }
+            }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_written_message_waits_until_it_is_sent_or_given_up() {
