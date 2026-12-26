@@ -6,6 +6,8 @@ gink publishes self-updating test builds, not releases, under the owner's releas
 
 `tools/publish-update` builds the current commit for Windows, refuses an uncommitted tree or a commit not on the public `main`, signs the manifest and uploads the files by hash, then the signature and the manifest, with `gink-test-windows.zip` and the page that offers it. The program was called gsignal: copies installed then are offered the program under that name too until all have moved (`FORMERLY` in the script), and the server answers at its old address as well.
 
+`tools/windows-update`, run after it, puts the same build on the maintainer's Windows PC at once and starts it, without waiting for the copy there to look for updates or to be left alone.
+
 `tools/usage` reads the installations' reports from the update server's logs: when each copy runs, and how long it is in front and in use.
 
 ## A Windows test machine

@@ -20,7 +20,7 @@
 //! publisher's machine, is what keeps a changed file out, whoever answers.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 use std::time::Duration;
 
@@ -97,9 +97,16 @@ fn install_id(data: &Path) -> String {
     id
 }
 
+static BUILD: OnceLock<String> = OnceLock::new();
+
+/// Names the build this program is, once, before anything asks.
+pub fn set_build(name: String) {
+    let _ = BUILD.set(name);
+}
+
 /// The build this program is.
 pub fn build() -> &'static str {
-    option_env!("GINK_BUILD").unwrap_or("unknown")
+    BUILD.get().map_or("unknown", |b| b)
 }
 
 /// A file of a build: its name beside the program, its SHA-256 in hex, and its size.

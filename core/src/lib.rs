@@ -476,6 +476,13 @@ pub extern "C" fn gsc_update_enable(on: bool) {
     update::enable(on);
 }
 
+/// # Safety
+/// `name` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_set_build(name: *const c_char) {
+    update::set_build(unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned());
+}
+
 /// The build this program is, as the update server names it.
 #[unsafe(no_mangle)]
 pub extern "C" fn gsc_build() -> *const c_char {

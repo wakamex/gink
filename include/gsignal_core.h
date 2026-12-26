@@ -114,7 +114,9 @@ void gsc_update_start(gsc_core *core, const char *folder);
 // named on a "skip BUILD" line of update.txt in the data folder is not taken; one taken is named in
 // updated.txt there, for the restarted program to say so.
 void gsc_update_enable(bool on);
-// The build this program is (a commit's short hash), as the update server names it.
+// The build this program is (a commit's short hash), as the update server names it: set once, before
+// any other call, and "unknown" otherwise.
+void gsc_set_build(const char *build);
 const char *gsc_build(void);
 
 // Each look for updates also reports, unless gsc_report_use(false) says not to, a random number

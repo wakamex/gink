@@ -83,6 +83,9 @@ def main():
     folder = args.bin or os.path.join(ROOT, "zig-out", "windows", "bin")
     if not build:
         sys.exit("--build is needed with --bin")
+    with open(os.path.join(folder, "gink.exe"), "rb") as f:
+        if build.encode() + b"\0" not in f.read():
+            sys.exit(f"gink.exe does not name itself build {build}: a copy running it would not know what it is")
     run(os.path.join(ROOT, "tools", "third-party-licenses"), os.path.join(folder, "THIRD-PARTY-LICENSES.md"))
     with open(KEY, "rb") as f:
         key = Ed25519PrivateKey.from_private_bytes(f.read())
