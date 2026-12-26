@@ -3,6 +3,7 @@
 #   tools/test-windows [SSH_HOST] [BIN_DIR]     (defaults: windows, zig-out/windows/bin)
 # The programs are started by a scheduled task marked interactive, which puts the window in the
 # signed-in user's session; a process started by SSH itself runs in a session with no desktop.
+# Only copies started from the test's own folder are ended first, not a gink in use there.
 # On a fresh profile, gink-core adds an account and waits for it to be linked; gink then opens
 # on the same profile, draws on the real display, and writes that frame to shot.png, which is copied
 # back into BIN_DIR as windows-shot.png. Exits 0 when the screenshot was written.
@@ -19,7 +20,7 @@ py() { python3 -c "import sys; from tests.test_signal_live import *
 account, account_socket = daemon(ACCOUNT_UNIT); peer, peer_socket = daemon(PEER_UNIT)
 $1" "${2:-}"; }
 
-ssh -o BatchMode=yes "$host" 'schtasks /End /TN gink-test 2>$null | Out-Null; Stop-Process -Name gink, gink-core -Force -ErrorAction SilentlyContinue; Start-Sleep 2; New-Item -ItemType Directory -Force "$env:USERPROFILE\gink-test" | Out-Null; Remove-Item "$env:USERPROFILE\gink-test\*" -Recurse -Force -ErrorAction SilentlyContinue'
+ssh -o BatchMode=yes "$host" 'schtasks /End /TN gink-test 2>$null | Out-Null; Get-Process gink, gink-core -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$env:USERPROFILE\gink-test\*" } | Stop-Process -Force; Start-Sleep 2; New-Item -ItemType Directory -Force "$env:USERPROFILE\gink-test" | Out-Null; Remove-Item "$env:USERPROFILE\gink-test\*" -Recurse -Force -ErrorAction SilentlyContinue'
 scp -q "$bin/gink.exe" "$bin/gink-core.exe" "$bin/ClankerTwemoji.ttf" "$bin/ClankerMono-Regular.ttf" "$bin/Inter-Regular.ttf" "$host:gink-test/"
 [ "$live" = 1 ] && before=$(py 'print(" ".join(str(d["id"]) for d in rpc(account_socket, "listDevices", {})))')
 ssh -o BatchMode=yes "$host" "powershell -NoProfile -ExecutionPolicy Bypass -Command -" <<PS
