@@ -1287,7 +1287,7 @@ impl Backend {
                 }
             }
             let mut fetches = futures::stream::iter(wanted).map(|(key, url)| async {
-                let picture = if url.is_empty() { Ok(None) } else { nostr_files::fetch(&self.web, &url, PICTURE_MAX).await.map(|bytes| Some(bytes).filter(|b| matches!(nostr_files::picture_type(b), Some(kind) if kind != "image/webp"))) };
+                let picture = if url.is_empty() { Ok(None) } else { nostr_files::fetch(&self.web, &url, PICTURE_MAX).await.map(|bytes| Some(bytes).filter(|b| nostr_files::picture_type(b).is_some())) };
                 (key, url, picture)
             }).buffer_unordered(FETCHES);
             while let Some((key, url, picture)) = fetches.next().await {

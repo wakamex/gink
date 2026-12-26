@@ -272,6 +272,8 @@ CREATE TABLE reaction_events (
 );
 CREATE INDEX reaction_events_by_message ON reaction_events (message_id);
 ",
+    // The window draws WebP now: people whose picture was one, noted as none, are asked about again.
+    "DELETE FROM pictures WHERE bytes IS NULL AND account_id IN (SELECT id FROM accounts WHERE protocol = 'nostr');",
 ];
 
 pub struct Account {

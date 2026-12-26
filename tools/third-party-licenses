@@ -32,6 +32,7 @@ def main():
         ("gesso", "MIT", os.path.join(gesso, "LICENSE")),
         ("SDL3", "zlib", os.path.join(pkg, hash_of(zon, "sdl"), "LICENSE.txt")),
         ("Opus", "BSD-3-Clause", os.path.join(pkg, hash_of(zon, "opus"), "COPYING")),
+        ("libwebp", "BSD-3-Clause", os.path.join(pkg, hash_of(zon, "webp"), "COPYING")),
         ("FFmpeg 9.0.2 (libavcodec, libavutil)", "LGPL-2.1-or-later", os.path.join(pkg, hash_of(zon, "ffmpeg"), "COPYING.LGPLv2.1")),
     ]
     for name in sorted(os.listdir(os.path.join(gesso, "vendor"))):

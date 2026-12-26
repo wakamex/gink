@@ -104,6 +104,7 @@ typedef struct {
     held_file files[MAX_FILES];  // in the order of their messages
     int nfiles;
     int64_t pictured[MAX_FILES]; // the attachments whose bytes the image cache was given
+    bool moving[MAX_FILES];  // and which of those are animated WebP files, which play as GIFs do
     int npictured;
     char attach[MAX_ATTACH][1024];  // the files that will go with the draft
     int nattach;
@@ -1268,12 +1269,25 @@ static const char *sender_of(const app *a, const gsc_message *m) {
 
 static const char *shown_text(const gsc_message *m) { return m->kind == GSC_DELETED ? "This message was deleted." : m->text; }
 
-// Whether a file is a GIF, which plays in place where pictures go.
-static bool gif(const held_file *f) { return !strcmp(f->type, "image/gif"); }
+// Whether a file is a picture that plays in place: a GIF, or an animated WebP, known as one from
+// when its bytes were given to the image cache (a still one is a picture like any other).
+static bool gif(const app *a, const held_file *f) {
+    if (!strcmp(f->type, "image/gif")) return true;
+    if (strcmp(f->type, "image/webp")) return false;
+    for (int i = 0; i < a->npictured; i++)
+        if (a->pictured[i] == f->id) return a->moving[i];
+    return false;
+}
+
+// Whether a WebP file's header says that it is animated.
+static bool animated_webp(const void *bytes, size_t len) {
+    const unsigned char *b = bytes;
+    return len > 20 && !memcmp(b, "RIFF", 4) && !memcmp(b + 8, "WEBPVP8X", 8) && (b[20] & 2);
+}
 
 // Whether a file is shown as a picture: a kind the image cache or the GIF player decodes, here, with a known size.
 static bool pictured(const held_file *f) {
-    return f->state == GSC_ATTACHMENT_HERE && f->w > 0 && f->h > 0 && (!strcmp(f->type, "image/png") || !strcmp(f->type, "image/jpeg") || gif(f));
+    return f->state == GSC_ATTACHMENT_HERE && f->w > 0 && f->h > 0 && (!strcmp(f->type, "image/png") || !strcmp(f->type, "image/jpeg") || !strcmp(f->type, "image/webp") || !strcmp(f->type, "image/gif"));
 }
 
 // Whether a file is shown as a video to play in its place: any video that is here.
@@ -1576,7 +1590,7 @@ static void attached_tiles(app *a, gs_ui *ui, gs_rect *r) {
         if (!a->attach_kind[i]) {
             a->attach_kind[i] = 2;
             SDL_PathInfo info;
-            if ((!strcmp(kind, "PNG") || !strcmp(kind, "JPG") || !strcmp(kind, "JPEG")) && SDL_GetPathInfo(path, &info) && info.size <= (32 << 20)) {
+            if ((!strcmp(kind, "PNG") || !strcmp(kind, "JPG") || !strcmp(kind, "JPEG") || !strcmp(kind, "WEBP")) && SDL_GetPathInfo(path, &info) && info.size <= (32 << 20)) {
                 size_t len;
                 void *bytes = SDL_LoadFile(path, &len);
                 if (bytes && gs_images_put(a->images, key, bytes, len)) a->attach_kind[i] = 1;
@@ -2002,14 +2016,14 @@ static void picture_tile(app *a, gs_ui *ui, const held_file *f, gs_rect at) {
     snprintf(key, sizeof key, "attachment-%lld", (long long)f->id);
     bool given = false;
     for (int k = 0; k < a->npictured && !given; k++) given = a->pictured[k] == f->id;
-    if (!given && !gif(f) && a->npictured < MAX_FILES) {
+    if (!given && strcmp(f->type, "image/gif") && a->npictured < MAX_FILES) {
         size_t len;
         const void *bytes = gsc_attachment_data(a->core, f->id, &len);
-        if (bytes && gs_images_put(a->images, key, bytes, len)) a->pictured[a->npictured++] = f->id;
+        if (bytes && gs_images_put(a->images, key, bytes, len)) a->moving[a->npictured] = animated_webp(bytes, len), a->pictured[a->npictured++] = f->id;
     }
     float scale = gs_ui_scale(ui);
-    gs_gif *moving = gif(f) ? gif_of(a, f->id) : NULL;
-    SDL_Texture *t = gif(f) ? NULL : gs_images_get(a->images, key, (int)(at.w * scale), (int)(at.h * scale));
+    gs_gif *moving = gif(a, f) ? gif_of(a, f->id) : NULL;
+    SDL_Texture *t = moving || !strcmp(f->type, "image/gif") ? NULL : gs_images_get(a->images, key, (int)(at.w * scale), (int)(at.h * scale));
     if (moving) gif_frame(a, ui, moving, at);
     else if (t) gs_ui_texture(ui, at, t, NULL);
     else gs_ui_fill(ui, at, gs_ui_style_of(ui)->raised);
@@ -2323,7 +2337,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         // A GIF plays whole and fitted, not zoomed; a click on it or beside it closes it.
         gs_gif *moving = NULL;
         for (int i = 0; i < a->nfiles && !moving; i++)
-            if (a->files[i].id == a->viewing && gif(&a->files[i])) moving = gif_of(a, a->viewing);
+            if (a->files[i].id == a->viewing && gif(a, &a->files[i])) moving = gif_of(a, a->viewing);
         if (moving) {
             gs_gif_size(moving, &w, &h);
             float fit = SDL_min(1, SDL_min(r.w / SDL_max(w, 1), r.h / SDL_max(h, 1)));

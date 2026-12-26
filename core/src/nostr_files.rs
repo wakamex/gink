@@ -160,7 +160,7 @@ pub fn decrypt(pointer: &Pointer, bytes: Vec<u8>) -> Option<Vec<u8>> {
     })
 }
 
-/// What kind of picture these bytes are, of those the window draws and WebP.
+/// What kind of picture these bytes are, of those the window draws.
 pub fn picture_type(bytes: &[u8]) -> Option<&'static str> {
     match bytes {
         [0x89, b'P', b'N', b'G', ..] => Some("image/png"),
