@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::db::NewMessage;
+use crate::db::{Db, NewMessage};
 use crate::shared::{now_ms, Command, Event, Shared, State};
 
 const DIRECT: i64 = 0;
@@ -486,16 +486,25 @@ enum Happened {
     Quiet,
 }
 
+/// Puts the messages earlier builds kept as they are kept now, once for each account.
+pub async fn tidy(db: &Db, account: i64) -> sqlx::Result<()> {
+    if db.tidied(account).await? {
+        return Ok(());
+    }
+    // (those kept under a nick as written, not its lowercase key, are named again)
+    db.lowercase_senders(account).await?;
+    // (those kept with IRC's formatting codes still in them are read again)
+    for (message, text) in db.coded_texts(account).await? {
+        let (plain, styles) = formatted(&text);
+        db.set_text_and_styles(message, &plain, &styles).await?;
+    }
+    db.set_tidied(account).await
+}
+
 async fn session(shared: &Arc<Shared>, account: i64, address: &str, commands: &mut mpsc::UnboundedReceiver<Command>) -> Result<(), String> {
     let address = parse_address(address)?;
     shared.update(account, |s| (s.state, s.error) = (State::Connecting, String::new()));
-    // (messages an earlier build kept under a nick as written, not its lowercase key, are named again)
-    shared.db.lowercase_senders(account).await.map_err(|e| e.to_string())?;
-    // (messages kept with IRC's formatting codes still in them, by an earlier build, are read again)
-    for (message, text) in shared.db.coded_texts(account).await.map_err(|e| e.to_string())? {
-        let (plain, styles) = formatted(&text);
-        shared.db.set_text_and_styles(message, &plain, &styles).await.map_err(|e| e.to_string())?;
-    }
+    tidy(&shared.db, account).await.map_err(|e| e.to_string())?;
     // The bouncer's networks, from a first connection; a server that is not such a bouncer is one network.
     let (mut control, _) = within("the sign-in", Link::open(&address, None)).await?;
     control.send("BOUNCER LISTNETWORKS").await?;

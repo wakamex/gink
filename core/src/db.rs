@@ -243,6 +243,8 @@ UPDATE accounts SET storage_version = NULL;
     "ALTER TABLE sent_log ADD COLUMN recipients TEXT NOT NULL DEFAULT '';",
     // Whether a group lets the account change its name and picture.
     "ALTER TABLE conversations ADD COLUMN editable INTEGER NOT NULL DEFAULT 0;",
+    // Whether an IRC account's messages from earlier builds have been put as they are kept now.
+    "ALTER TABLE accounts ADD COLUMN tidied INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub struct Account {
@@ -1234,6 +1236,16 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Whether an account's messages from earlier builds have been put as they are kept now: that goes
+    /// through every message, and nothing else can write meanwhile, so it is done once.
+    pub async fn tidied(&self, account: i64) -> sqlx::Result<bool> {
+        sqlx::query_scalar("SELECT tidied FROM accounts WHERE id = ?").bind(account).fetch_one(&self.0).await
+    }
+
+    pub async fn set_tidied(&self, account: i64) -> sqlx::Result<()> {
+        sqlx::query("UPDATE accounts SET tidied = 1 WHERE id = ?").bind(account).execute(&self.0).await.map(|_| ())
+    }
+
     /// Gives an account's messages their sender's key in lowercase, as IRC nicks are keyed, and the
     /// person under that key the colour the nick as written had.
     pub async fn lowercase_senders(&self, account: i64) -> sqlx::Result<()> {
@@ -1400,6 +1412,28 @@ mod tests {
                     assert_eq!(db.sent(account, sent_ms, person).await.unwrap(), None);
                 }
             }
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn messages_of_earlier_builds_are_tidied_once() {
+        let dir = std::env::temp_dir().join(format!("gsignal-db-test-tidy-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = Db::open(&dir.join("test.db"), &[7; 32]).await.unwrap();
+            let account = db.add_account("irc", "test").await.unwrap();
+            sqlx::query("INSERT INTO conversations (account_id, key, kind, title) VALUES (?, 'k', 1, 't')").bind(account).execute(&db.0).await.unwrap();
+            let add = |sent: i64| sqlx::query("INSERT INTO messages (conversation_id, outgoing, sender, sent_ms, received_ms, text) VALUES (1, 0, 'Ann', ?1, ?1, char(2) || 'hi')").bind(sent).execute(&db.0);
+            let kept = || async { sqlx::query_as::<_, (String, String)>("SELECT sender, text FROM messages ORDER BY sent_ms").fetch_all(&db.0).await.unwrap() };
+            add(1000).await.unwrap();
+            crate::irc::tidy(&db, account).await.unwrap();
+            assert_eq!(kept().await, [("ann".into(), "hi".into())]);
+            // (one put there since is as this build kept it, and is not gone through again)
+            add(2000).await.unwrap();
+            crate::irc::tidy(&db, account).await.unwrap();
+            assert_eq!(kept().await[1], ("Ann".into(), "\u{2}hi".into()));
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }
