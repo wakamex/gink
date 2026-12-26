@@ -26,6 +26,7 @@ units of the two daemons, each started as `signal-cli -a NUMBER daemon --socket 
 GINK_LIVE_DATA is the linked profile's folder; GINK_LIVE_DRIVER is the gink-core program.
 """
 
+import base64
 import json
 import os
 import re
@@ -719,6 +720,42 @@ class SignalLive(unittest.TestCase):
         files = [re.findall(r"Filename: (\S+)", e) for e in envelopes]
         self.assertEqual(files, [["picture.png"], ["one.mp3"], ["two.mp3"]], "the files were not sent one kind to a message")
         self.assertIn(text, envelopes[0], "the text did not go with the picture")
+
+    def test_29_a_group_given_a_name_and_a_picture_in_gsignal_shows_them_to_the_peer(self):
+        name, other = "gsignal test", f"gsignal test {uuid.uuid4().hex[:4]}"
+        group = next(g["id"] for g in rpc(self.peer_socket, "listGroups", {}) if g["name"].startswith(name))
+        driver = self.online()
+
+        def renamed(old, new):
+            driver.tell(f"rename {old} | {new}")
+            self.assertIsNotNone(driver.wait(rf'^message in {re.escape(new)} \|  \| The group is now called "{re.escape(new)}"\.$', 40), f"the new name was not said here: {driver.lines[-6:]}")
+            deadline, seen = time.time() + 30, None
+            while time.time() < deadline and seen != new:
+                time.sleep(1)
+                seen = next(g["name"] for g in rpc(self.peer_socket, "listGroups", {}) if g["id"] == group)
+            self.assertEqual(seen, new, "the peer does not see the new name")
+
+        self.addCleanup(lambda: rpc(self.peer_socket, "updateGroup", {"groupId": group, "name": name}))
+        renamed(name, other)
+        renamed(other, name)
+        with tempfile.TemporaryDirectory() as folder:
+            path, got = os.path.join(folder, "group.png"), os.path.join(folder, "got.png")
+            picture = png(96, 96)
+            with open(path, "wb") as f:
+                f.write(picture)
+            driver.tell(f"set-picture {name} | {path}")
+            deadline, seen = time.time() + 40, b""
+            while time.time() < deadline and seen != picture:
+                time.sleep(1)
+                try:
+                    seen = base64.b64decode(rpc(self.peer_socket, "getAvatar", {"groupId": group})["data"])
+                except RuntimeError:  # (it has none yet)
+                    pass
+            self.assertEqual(seen, picture, f"the peer does not see the picture: {driver.lines[-6:]}")
+            driver.tell(f"picture {name} | {got}")
+            self.assertIsNotNone(driver.wait(rf"^picture {re.escape(name)} \| {len(picture)}$", 5), "the picture is not shown here")
+            with open(got, "rb") as f:
+                self.assertEqual(f.read(), picture)
 
 
 if __name__ == "__main__":

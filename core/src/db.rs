@@ -241,6 +241,8 @@ UPDATE accounts SET storage_version = NULL;
     // Whom each thing the account sent went to, one key to a line: it is sent again to them alone.
     // What was noted before says nobody.
     "ALTER TABLE sent_log ADD COLUMN recipients TEXT NOT NULL DEFAULT '';",
+    // Whether a group lets the account change its name and picture.
+    "ALTER TABLE conversations ADD COLUMN editable INTEGER NOT NULL DEFAULT 0;",
 ];
 
 pub struct Account {
@@ -272,6 +274,8 @@ pub struct Conversation {
     pub person: i64,
     /// For a group, whether the account is one of its administrators.
     pub admin: bool,
+    /// For a group, whether the account may change its name and picture.
+    pub editable: bool,
     /// Of the unread messages, those that mention the account.
     pub unread_mentions: i64,
 }
@@ -626,19 +630,26 @@ impl Db {
                     c.accepted = 0,
                     CASE WHEN c.kind = 1 AND m.outgoing = 0 AND m.kind = 0 THEN COALESCE(NULLIF((SELECT name FROM people WHERE account_id = c.account_id AND key = m.sender), ''), 'Someone') WHEN c.kind = 1 AND m.outgoing = 1 THEN 'me' ELSE '' END,
                     c.admin,
-                    (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id AND outgoing = 0 AND read_ms IS NULL AND mentions_me = 1)
+                    (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id AND outgoing = 0 AND read_ms IS NULL AND mentions_me = 1),
+                    c.editable
              FROM conversations c
              LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
              ORDER BY COALESCE(m.id, 0) DESC, c.title COLLATE NOCASE",
         )
         .fetch_all(&self.0)
         .await?;
-        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14) }).collect())
+        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14), editable: r.get(15) }).collect())
     }
 
     /// Notes whether the account is an administrator of a group. Returns whether that changed.
     pub async fn set_admin(&self, conversation: i64, admin: bool) -> sqlx::Result<bool> {
         let done = sqlx::query("UPDATE conversations SET admin = ?2 WHERE id = ?1 AND admin != ?2").bind(conversation).bind(admin).execute(&self.0).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Notes whether the account may change a group's name and picture. Returns whether that changed.
+    pub async fn set_editable(&self, conversation: i64, editable: bool) -> sqlx::Result<bool> {
+        let done = sqlx::query("UPDATE conversations SET editable = ?2 WHERE id = ?1 AND editable != ?2").bind(conversation).bind(editable).execute(&self.0).await?;
         Ok(done.rows_affected() > 0)
     }
 

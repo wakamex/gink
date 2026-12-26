@@ -69,6 +69,7 @@ pub struct GscConversation {
     last_sender: *const c_char,
     admin: bool,
     unread_mentions: c_int,
+    editable: bool,
 }
 
 #[repr(C)]
@@ -313,6 +314,7 @@ pub unsafe extern "C" fn gsc_conversations(core: *mut Core, out: *mut GscConvers
             last_sender: lend(&mut core.conversation_strings, &c.last_sender),
             admin: c.admin,
             unread_mentions: c.unread_mentions as c_int,
+            editable: c.editable,
         };
         unsafe { out.add(i).write(conversation) };
     }
@@ -525,6 +527,30 @@ pub unsafe extern "C" fn gsc_remove_member(core: *mut Core, conversation: i64, k
     let Ok(Some((account, _, _))) = core.runtime.block_on(core.shared.db.conversation_key(conversation)) else { return };
     if let Some(commands) = core.commands.get(&account) {
         let _ = commands.send(Command::RemoveMember { conversation, key });
+    }
+}
+
+/// # Safety
+/// `core` came from `gsc_open` and `name` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_rename_group(core: *mut Core, conversation: i64, name: *const c_char) {
+    let core = unsafe { &mut *core };
+    let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+    let Ok(Some((account, _, _))) = core.runtime.block_on(core.shared.db.conversation_key(conversation)) else { return };
+    if let Some(commands) = core.commands.get(&account) {
+        let _ = commands.send(Command::RenameGroup { conversation, name });
+    }
+}
+
+/// # Safety
+/// `core` came from `gsc_open` and `path` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_set_group_picture(core: *mut Core, conversation: i64, path: *const c_char) {
+    let core = unsafe { &mut *core };
+    let path = unsafe { CStr::from_ptr(path) }.to_string_lossy().into_owned();
+    let Ok(Some((account, _, _))) = core.runtime.block_on(core.shared.db.conversation_key(conversation)) else { return };
+    if let Some(commands) = core.commands.get(&account) {
+        let _ = commands.send(Command::SetGroupPicture { conversation, path });
     }
 }
 

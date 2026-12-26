@@ -19,6 +19,8 @@
 //   accept TITLE                         (accepts a conversation held apart as a request)
 //   timer TITLE | SECONDS                (sets a conversation's disappearing timer; 0 turns it off)
 //   remove TITLE | KEY                   (removes a member, by key, from a group the account administers)
+//   rename TITLE | NAME                  (gives a group another name)
+//   set-picture TITLE | PATH             (gives a group the PNG or JPEG file as its picture)
 //   picture TITLE | PATH                 (writes the conversation's picture to PATH, and prints "picture TITLE | BYTES", 0 for none)
 // Lines printed:
 //   account ID STATE LABEL undecryptable=N error=...
@@ -99,6 +101,8 @@ static void obey(gsc_core *core, char *line) {
     if (!strcmp(verb, "accept")) { gsc_accept(core, c->id); return; }
     if (!strcmp(verb, "timer") && nparts == 2) { gsc_set_timer(core, c->id, SDL_atoi(part[1])); return; }
     if (!strcmp(verb, "remove") && nparts == 2) { gsc_remove_member(core, c->id, part[1]); return; }
+    if (!strcmp(verb, "rename") && nparts == 2) { gsc_rename_group(core, c->id, part[1]); return; }
+    if (!strcmp(verb, "set-picture") && nparts == 2) { gsc_set_group_picture(core, c->id, part[1]); return; }
     if (!strcmp(verb, "picture") && nparts == 2) {
         size_t len = 0;
         const void *bytes = gsc_avatar(core, c->id, &len);

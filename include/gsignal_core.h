@@ -76,6 +76,7 @@ typedef struct {
     const char *last_sender;  // in a group, who wrote the newest message ("me" for the account); "" elsewhere
     bool admin;             // a group the account administers, which may change who is in it
     int unread_mentions;    // of the unread messages, those that name the account (on IRC, its nick)
+    bool editable;          // a group that lets the account change its name and picture
 } gsc_conversation;
 
 // Conversations, newest first; those without messages follow, by title. Writes up to max and
@@ -211,6 +212,11 @@ int gsc_members(gsc_core *core, int64_t conversation, gsc_member *out, int max);
 // the group's members, the removed one among them, are told. The conversation says so when it is
 // done; when it cannot be, the account's error says why.
 void gsc_remove_member(gsc_core *core, int64_t conversation, const char *key);
+// Gives a group that lets the account edit it another name, of at most 32 characters as Signal's
+// own programs allow, or the PNG or JPEG file at path, of just under 3 MB at most, as its picture.
+// Its members are told, and an account's error says why when it cannot be done, as above.
+void gsc_rename_group(gsc_core *core, int64_t conversation, const char *name);
+void gsc_set_group_picture(gsc_core *core, int64_t conversation, const char *path);
 
 // The members a group's picture is made of when it has none of its own: up to max of them, those
 // who wrote most there in the last 30 days first, the rest of a quiet group in a fixed order.

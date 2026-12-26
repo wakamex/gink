@@ -586,7 +586,7 @@ async fn session(shared: &Arc<Shared>, account: i64, address: &str, commands: &m
                     }
                 }
             },
-            // (what Signal has and IRC does not: timers, removing members, requests, sessions, typing)
+            // (what Signal has and IRC does not: timers, changing groups, requests, sessions, typing)
             Happened::Command(Some(_)) => {},
         }
     }

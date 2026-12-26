@@ -9,11 +9,12 @@ use signal_client::Manager;
 use signal_client::libsignal_service::cipher::DecryptionFailure;
 use signal_client::libsignal_service::configuration::SignalServers;
 use signal_client::libsignal_service::content::{Content, ContentBody, DataMessage, GroupContextV2};
+use signal_client::libsignal_service::groups_v2::AccessRequired;
 use signal_client::libsignal_service::prelude::{ProtobufMessage, Uuid};
 use signal_client::libsignal_service::protocol::{DeviceId, IdentityKeyStore, ProtocolAddress, ServiceId};
 use signal_client::libsignal_service::sender::AttachmentSpec;
 use signal_client::libsignal_service::zkgroup::groups::{GroupMasterKey, GroupSecretParams};
-use signal_client::manager::Registered;
+use signal_client::manager::{GROUP_PICTURE_MAX, Registered};
 use signal_client::model::identity::OnNewIdentity;
 use signal_client::model::messages::Received;
 use signal_client::proto::body_range::AssociatedValue;
@@ -27,6 +28,7 @@ use signal_client::proto::{AttachmentPointer, BodyRange, EditMessage, ReceiptMes
 use signal_client::store::{ContentsStore, StateStore, Store, Thread};
 use signal_store::SqliteStore;
 use tokio::sync::mpsc;
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::db::{NewAttachment, NewMessage, Target, Waiting};
 use crate::shared::{Change, Command, Event, Shared, State, now_ms};
@@ -317,6 +319,14 @@ async fn session(shared: &Arc<Shared>, account: i64, device_name: &str, commands
                     let result = remove_member(shared, account, &mut client, conversation, &key).await;
                     shared.update(account, |s| s.error = result.err().unwrap_or_default());
                 }
+                Some(Command::RenameGroup { conversation, name }) => {
+                    let result = rename_group(shared, account, &mut client, conversation, &name).await;
+                    shared.update(account, |s| s.error = result.err().unwrap_or_default());
+                }
+                Some(Command::SetGroupPicture { conversation, path }) => {
+                    let result = set_group_picture(shared, account, &mut client, conversation, &path).await;
+                    shared.update(account, |s| s.error = result.err().unwrap_or_default());
+                }
                 Some(Command::Accept { conversation }) => {
                     let result = accept(shared, account, &mut client, conversation).await;
                     shared.update(account, |s| s.error = result.err().unwrap_or_default());
@@ -435,7 +445,7 @@ async fn forget(client: &Client, content: &Content) {
 /// and says in the conversation what became different: a new name, who joined, who left, a new
 /// timer. Who made the change is not known here, so it is not said. A state older than the one
 /// the conversation was last brought up to changes nothing. Returns whether the conversation is
-/// new or was renamed.
+/// new, was renamed, or lets the account do other things than before.
 async fn refresh_group(shared: &Arc<Shared>, account: i64, client: &Client, master_key: &[u8; 32], group: &signal_client::model::groups::Group) -> bool {
     let key = hex::encode(master_key);
     let before = shared.db.conversation_by_key(account, &key).await.ok().flatten();
@@ -471,6 +481,9 @@ async fn refresh_group(shared: &Arc<Shared>, account: i64, client: &Client, mast
     let _ = shared.db.set_members(conversation, &now).await;
     let admin = group.members.iter().any(|m| Uuid::from(m.aci) == own && m.role == signal_client::libsignal_service::groups_v2::Role::Administrator);
     let admin_changed = shared.db.set_admin(conversation, admin).await.unwrap_or(false);
+    let member = group.members.iter().any(|m| Uuid::from(m.aci) == own);
+    let editable = admin || member && group.access_control.as_ref().is_some_and(|a| matches!(a.attributes, AccessRequired::Any | AccessRequired::Member));
+    let editable_changed = shared.db.set_editable(conversation, editable).await.unwrap_or(false);
     let timer = group.disappearing_messages_timer.as_ref().map_or(0, |t| t.duration as i64);
     let timer_was = shared.db.timer_changed(conversation, timer).await.ok().flatten();
     // (a group seen for the first time has nothing to be different from)
@@ -490,14 +503,14 @@ async fn refresh_group(shared: &Arc<Shared>, account: i64, client: &Client, mast
     if timer_was.is_some() {
         said.push(timer_text("Disappearing messages are", timer));
     }
-    // (the window shows what an admin may do, so it reads the conversations again)
     if admin_changed {
         said.push(if admin { "You are now an admin of the group." } else { "You are no longer an admin of the group." }.to_owned());
     }
     for text in said {
         let _ = event(shared, account, conversation, &text, false).await;
     }
-    new || admin_changed
+    // (the window shows what the account may do there, so it reads the conversations again)
+    new || admin_changed || editable_changed
 }
 
 /// "… now off." or "… now set to 1 week.", for a timer in seconds.
@@ -1188,26 +1201,80 @@ async fn set_timer(shared: &Arc<Shared>, account: i64, client: &mut Client, conv
     Ok(())
 }
 
-/// Removes a member from a group the account administers, and says so in the conversation as any
-/// change of its members is said.
-async fn remove_member(shared: &Arc<Shared>, account: i64, client: &mut Client, conversation: i64, key: &str) -> Result<(), String> {
-    let Some((_, group_key, kind)) = shared.db.conversation_key(conversation).await.map_err(text)? else { return Ok(()) };
-    if kind != GROUP {
-        return Ok(());
-    }
-    let master_key: [u8; 32] = hex::decode(&group_key).ok().and_then(|k| k.try_into().ok()).ok_or("not a group")?;
-    let Some(ServiceId::Aci(member)) = ServiceId::parse_from_service_id_string(key) else { return Err("not a person's identifier".into()) };
-    client.remove_group_member(master_key, member).await.map_err(|e| match e.to_string() {
-        e if e.contains("403") => "only the group's administrators can remove a member".to_owned(),
-        e => format!("the member could not be removed: {e}"),
-    })?;
+/// The key of a group's conversation as kept, and the master key it stands for.
+async fn group_keys(shared: &Arc<Shared>, conversation: i64) -> Result<(String, [u8; 32]), String> {
+    let (_, key, _) = shared.db.conversation_key(conversation).await.map_err(text)?.filter(|c| c.2 == GROUP).ok_or("not a group")?;
+    let master_key = hex::decode(&key).ok().and_then(|k| k.try_into().ok()).ok_or("not a group")?;
+    Ok((key, master_key))
+}
+
+/// Brings a group's conversation up to a change just made here, and says there what is different.
+async fn group_changed(shared: &Arc<Shared>, account: i64, client: &Client, conversation: i64, master_key: [u8; 32]) {
     if let Ok(Some(group)) = client.store().group(master_key).await
         && refresh_group(shared, account, client, &master_key, &group).await
     {
         shared.push(Event::Conversations);
     }
     shared.push(Event::ConversationChanged { account, conversation });
+}
+
+/// Removes a member from a group the account administers, and says so in the conversation as any
+/// change of its members is said.
+async fn remove_member(shared: &Arc<Shared>, account: i64, client: &mut Client, conversation: i64, key: &str) -> Result<(), String> {
+    let (_, master_key) = group_keys(shared, conversation).await?;
+    let Some(ServiceId::Aci(member)) = ServiceId::parse_from_service_id_string(key) else { return Err("not a person's identifier".into()) };
+    client.remove_group_member(master_key, member).await.map_err(|e| match e.to_string() {
+        e if e.contains("403") => "only the group's administrators can remove a member".to_owned(),
+        e => format!("the member could not be removed: {e}"),
+    })?;
+    group_changed(shared, account, client, conversation, master_key).await;
     Ok(())
+}
+
+/// The most characters Signal's own programs let a group's name have.
+const GROUP_NAME_MAX: usize = 32;
+
+/// Gives a group another name, which is said in the conversation as any new name is.
+async fn rename_group(shared: &Arc<Shared>, account: i64, client: &mut Client, conversation: i64, name: &str) -> Result<(), String> {
+    let (_, master_key) = group_keys(shared, conversation).await?;
+    let name = name.trim();
+    if name.is_empty() || name.graphemes(true).count() > GROUP_NAME_MAX {
+        return Err(format!("a group's name has 1 to {GROUP_NAME_MAX} characters"));
+    }
+    client.rename_group(master_key, name).await.map_err(|e| match e.to_string() {
+        e if e.contains("403") => "the group does not let you change its name".to_owned(),
+        e => format!("the group's name could not be changed: {e}"),
+    })?;
+    group_changed(shared, account, client, conversation, master_key).await;
+    Ok(())
+}
+
+/// Gives a group the picture in a file, without what the file says of where and with what it was taken.
+async fn set_group_picture(shared: &Arc<Shared>, account: i64, client: &mut Client, conversation: i64, path: &str) -> Result<(), String> {
+    let (key, master_key) = group_keys(shared, conversation).await?;
+    let picture = group_picture(std::fs::read(path).map_err(|e| format!("{path}: {e}"))?)?;
+    let address = client.set_group_picture(master_key, &picture).await.map_err(|e| match e.to_string() {
+        e if e.contains("403") => "the group does not let you change its picture".to_owned(),
+        e => format!("the group's picture could not be changed: {e}"),
+    })?;
+    if shared.db.set_avatar(account, &key, Some(&picture), &address, now_ms()).await.map_err(text)? {
+        shared.push(Event::Conversations);
+    }
+    group_changed(shared, account, client, conversation, master_key).await;
+    Ok(())
+}
+
+/// A file as a group's picture: a PNG or JPEG, which every Signal program shows, small enough for
+/// the service, without its metadata.
+fn group_picture(bytes: Vec<u8>) -> Result<Vec<u8>, String> {
+    if !bytes.starts_with(&[0xff, 0xd8]) && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return Err("a group's picture is a PNG or JPEG file".into());
+    }
+    let picture = crate::strip::strip(bytes, false).ok_or("the picture is damaged")?;
+    if picture.len() > GROUP_PICTURE_MAX {
+        return Err(format!("the picture is {:.1} MB, and Signal takes at most 3 MB for a group's", picture.len() as f64 / (1024.0 * 1024.0)));
+    }
+    Ok(picture)
 }
 
 /// Tells the account's other devices that a conversation held apart as a request was accepted
@@ -1525,7 +1592,7 @@ fn detail(error: impl std::error::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{SPOILER_FROM, SPOILER_TO, cover_spoilers, image_size, mention_ranges, replace_utf16, timer_text};
+    use super::{GROUP_PICTURE_MAX, SPOILER_FROM, SPOILER_TO, cover_spoilers, group_picture, image_size, mention_ranges, replace_utf16, timer_text};
 
     #[test]
     fn a_spoiler_is_covered_letter_by_letter_and_kept_as_written() {
@@ -1546,6 +1613,22 @@ mod tests {
         assert_eq!(covered.chars().count(), clear.unwrap().chars().count());
         assert_eq!(styles, "2 15 18\n1 10 18\n");
         assert_eq!(cover_spoilers("nothing hidden"), ("nothing hidden".to_owned(), None, String::new()));
+    }
+
+    #[test]
+    fn a_groups_picture_is_a_png_or_jpeg_the_service_takes() {
+        let png = |size: usize| {
+            let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
+            file.extend((size as u32).to_be_bytes());
+            file.extend(b"IDAT");
+            file.resize(file.len() + size + 4, 0);
+            file.extend(b"\0\0\0\0IEND\0\0\0\0");
+            file
+        };
+        assert_eq!(group_picture(png(100)), Ok(png(100)));
+        assert!(group_picture(png(GROUP_PICTURE_MAX)).unwrap_err().contains("at most 3 MB"));
+        assert!(group_picture(b"GIF89a".to_vec()).unwrap_err().contains("PNG or JPEG"));
+        assert!(group_picture(b"\xff\xd8\xff\xe1\0\x40Exif".to_vec()).unwrap_err().contains("damaged"));
     }
 
     #[test]

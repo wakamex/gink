@@ -38,6 +38,10 @@ pub enum Command {
     Accept { conversation: i64 },
     /// Remove a member, by key, from a group the account administers.
     RemoveMember { conversation: i64, key: String },
+    /// Give a group another name.
+    RenameGroup { conversation: i64, name: String },
+    /// Give a group the picture in the file at `path`.
+    SetGroupPicture { conversation: i64, path: String },
     Typing { key: String, kind: i64, started: bool },
     ResetSession { key: String },
 }

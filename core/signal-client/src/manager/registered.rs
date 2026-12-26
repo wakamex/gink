@@ -11,7 +11,7 @@ use libsignal_service::provisioning::ProvisioningSecrets;
 use libsignal_service::{
     attachment_cipher::decrypt_in_place,
     cipher::{self, DecryptionFailure},
-    configuration::{ServiceConfiguration, SignalServers},
+    configuration::{Endpoint, ServiceConfiguration, SignalServers},
     content::{Content, ContentBody, Metadata},
     encrypt_device_name,
     groups_v2::{decrypt_group, GroupsManager, InMemoryCredentialsCache},
@@ -20,18 +20,19 @@ use libsignal_service::{
     profile_cipher::ProfileCipher,
     proto::{
         data_message::Delete,
+        group_attribute_blob, group_change,
         sync_message::{
             self, sticker_pack_operation, Content as SyncContent, StickerPackOperation,
         },
-        AttachmentPointer, DataMessage, EditMessage, GroupContextV2, NullMessage, SyncMessage,
-        Verified,
+        AttachmentPointer, AvatarUploadAttributes, DataMessage, EditMessage, GroupAttributeBlob,
+        GroupChangeResponse, GroupContextV2, NullMessage, SyncMessage, Verified,
     },
     protocol::{
         Aci, DeviceId, IdentityKeyStore, SenderCertificate, ServiceId, ServiceIdKind,
         SignalProtocolError, Username,
     },
     provisioning::ProvisioningError,
-    push_service::{PushService, ServiceIds, DEFAULT_DEVICE_ID},
+    push_service::{HttpAuth, HttpAuthOverride, PushService, ServiceIds, DEFAULT_DEVICE_ID},
     sender::{AttachmentSpec, AttachmentUploadError},
     sticker_cipher::derive_key,
     unidentified_access::UnidentifiedAccess,
@@ -793,50 +794,80 @@ impl<S: Store> Manager<S, Registered> {
         }))
     }
 
-    /// Removes a member from a group, as one of its administrators: the change is made on the
-    /// service, the group's kept state is brought up to it, and the group's members, the removed
-    /// one among them, are sent the change so their programs show it at once. The service refuses
-    /// the change from an account that is not an administrator, or one made against a revision
-    /// that is no longer the newest.
+    /// Removes a member from a group, as one of its administrators, and sends the one removed the
+    /// change too, so that their programs show it at once.
     pub async fn remove_group_member(
         &mut self,
         master_key_bytes: [u8; 32],
         member: Aci,
     ) -> Result<(), Error<S::Error>> {
-        use libsignal_service::proto::{group_change, GroupChangeResponse};
-
-        let mut gm = Box::pin(self.groups_manager()).await?;
-        let Some(group) = upsert_group(&self.store, &mut gm, &master_key_bytes, &0).await? else {
-            return Err(Error::UnknownGroup);
-        };
         let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key_bytes));
         let deleted = libsignal_service::zkgroup::serialize(&secret.encrypt_service_id(ServiceId::Aci(member)));
-        let revision = group.revision + 1;
         let actions = group_change::Actions {
-            version: revision,
             delete_members: vec![group_change::actions::DeleteMemberAction { deleted_user_id: deleted }],
             ..Default::default()
         };
-        let auth = gm.get_authorization_for_today(&mut rng(), secret).await?;
-        let response = self
-            .identified_push_service()
-            .request(
-                reqwest::Method::PATCH,
-                libsignal_service::configuration::Endpoint::storage("/v2/groups/"),
-                libsignal_service::push_service::HttpAuthOverride::Identified(auth),
-            )?
-            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
-            .body(actions.encode_to_vec())
-            .send()
-            .await
-            .map_err(|e| libsignal_service::prelude::ServiceError::SendError { reason: e.to_string() })?;
-        let status = response.status();
-        let body = response.bytes().await.map_err(|e| libsignal_service::prelude::ServiceError::SendError { reason: e.to_string() })?;
-        if !status.is_success() {
-            return Err(libsignal_service::prelude::ServiceError::UnhandledResponseCode { status, body: String::from_utf8_lossy(&body).into_owned() }.into());
+        let (update, timestamp) = self.change_group(master_key_bytes, actions).await?;
+        if let Err(error) = self.send_message(member, update, timestamp).await {
+            warn!(%error, "the removed member could not be sent the change");
         }
+        Ok(())
+    }
+
+    /// Gives a group another name.
+    pub async fn rename_group(&mut self, master_key_bytes: [u8; 32], title: &str) -> Result<(), Error<S::Error>> {
+        let title = encrypt_group_attribute(master_key_bytes, group_attribute_blob::Content::Title(title.to_owned()));
+        let actions = group_change::Actions {
+            modify_title: Some(group_change::actions::ModifyTitleAction { title }),
+            ..Default::default()
+        };
+        self.change_group(master_key_bytes, actions).await?;
+        Ok(())
+    }
+
+    /// Gives a group another picture, a file of at most `GROUP_PICTURE_MAX` bytes: it is encrypted
+    /// for the group's members, put where the service keeps such pictures, and the group is
+    /// changed to name that place, which is returned.
+    pub async fn set_group_picture(&mut self, master_key_bytes: [u8; 32], picture: &AvatarBytes) -> Result<String, Error<S::Error>> {
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key_bytes));
+        let auth = Box::pin(self.groups_manager()).await?.get_authorization_for_today(&mut rng(), secret).await?;
+        let form = self.group_request(reqwest::Method::GET, "/v2/groups/avatar/form", auth, vec![]).await?;
+        let form = AvatarUploadAttributes::decode(form).map_err(|_| ServiceError::InvalidFrame { reason: "a picture upload form that does not decode" })?;
+        // (the library's type for the same form can only be made by reading it from JSON)
+        let attributes = serde_json::from_value(serde_json::json!({
+            "key": form.key, "credential": form.credential, "acl": form.acl, "algorithm": form.algorithm,
+            "date": form.date, "policy": form.policy, "signature": form.signature,
+        }))
+        .map_err(|_| ServiceError::InvalidFrame { reason: "a picture upload form that lacks a part" })?;
+        let encrypted = encrypt_group_attribute(master_key_bytes, group_attribute_blob::Content::Avatar(picture.clone()));
+        self.identified_push_service().upload_to_cdn0("/", attributes, "file".to_owned(), encrypted.as_slice()).await?;
+        let actions = group_change::Actions {
+            modify_avatar: Some(group_change::actions::ModifyAvatarAction { avatar: form.key.clone() }),
+            ..Default::default()
+        };
+        self.change_group(master_key_bytes, actions).await?;
+        let _ = self.store.save_group_avatar(master_key_bytes, picture).await;
+        Ok(form.key)
+    }
+
+    /// Changes a group: the change is made on the service against the group's newest state, the
+    /// state kept here is brought up to it, and the group's members are sent the change so their
+    /// programs show it at once. Returns the message they were sent and its time. The service
+    /// refuses a change the group does not let the account make.
+    async fn change_group(&mut self, master_key_bytes: [u8; 32], mut actions: group_change::Actions) -> Result<(DataMessage, u64), Error<S::Error>> {
+        let mut gm = Box::pin(self.groups_manager()).await?;
+        // (no revision is as high as this, so the group is always fetched: one changed elsewhere a
+        // moment ago would have the change refused)
+        let Some(group) = upsert_group(&self.store, &mut gm, &master_key_bytes, &u32::MAX).await? else {
+            return Err(Error::UnknownGroup);
+        };
+        let revision = group.revision + 1;
+        actions.version = revision;
+        let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key_bytes));
+        let auth = gm.get_authorization_for_today(&mut rng(), secret).await?;
+        let body = self.group_request(reqwest::Method::PATCH, "/v2/groups/", auth, actions.encode_to_vec()).await?;
         let change = GroupChangeResponse::decode(body)
-            .map_err(|_| libsignal_service::prelude::ServiceError::InvalidFrame { reason: "a group change response that does not decode" })?
+            .map_err(|_| ServiceError::InvalidFrame { reason: "a group change response that does not decode" })?
             .group_change
             .unwrap_or_default();
         upsert_group(&self.store, &mut gm, &master_key_bytes, &revision).await?;
@@ -852,12 +883,27 @@ impl<S: Store> Manager<S, Registered> {
             timestamp: Some(timestamp),
             ..Default::default()
         };
-        // (the remaining members, from the state just brought up to date, and the one removed)
         self.send_message_to_group(&master_key_bytes, update.clone(), timestamp).await?;
-        if let Err(error) = self.send_message(member, update, timestamp).await {
-            warn!(%error, "the removed member could not be sent the change");
+        Ok((update, timestamp))
+    }
+
+    /// Asks the service that keeps groups, as a member of one, and returns the body of its answer.
+    async fn group_request(&self, method: reqwest::Method, path: &str, auth: HttpAuth, body: Vec<u8>) -> Result<bytes::Bytes, Error<S::Error>> {
+        let failed = |e: reqwest::Error| ServiceError::SendError { reason: e.to_string() };
+        let response = self
+            .identified_push_service()
+            .request(method, Endpoint::storage(path), HttpAuthOverride::Identified(auth))?
+            .header(reqwest::header::CONTENT_TYPE, "application/x-protobuf")
+            .body(body)
+            .send()
+            .await
+            .map_err(failed)?;
+        let status = response.status();
+        let body = response.bytes().await.map_err(failed)?;
+        if !status.is_success() {
+            return Err(ServiceError::UnhandledResponseCode { status, body: String::from_utf8_lossy(&body).into_owned() }.into());
         }
-        Ok(())
+        Ok(body)
     }
 
     /// Fetches the group picture at an address `group_avatar_path` gave, and keeps it.
@@ -1977,6 +2023,17 @@ fn ensure_data_message_timestamp(content_body: &mut ContentBody, timestamp: u64)
     }
 }
 
+/// The largest picture a group can be given, in bytes: the service takes 3 MiB, and the encryption
+/// adds less than the kilobyte left for it.
+pub const GROUP_PICTURE_MAX: usize = 3 * 1024 * 1024 - 1024;
+
+/// Encrypts a group's name or picture for its members.
+fn encrypt_group_attribute(master_key_bytes: [u8; 32], content: group_attribute_blob::Content) -> Vec<u8> {
+    let secret = GroupSecretParams::derive_from_master_key(GroupMasterKey::new(master_key_bytes));
+    let blob = GroupAttributeBlob { content: Some(content) };
+    secret.encrypt_blob_with_padding(rand::random(), &blob.encode_to_vec(), 0)
+}
+
 async fn upsert_group<S: Store>(
     store: &S,
     groups_manager: &mut GroupsManager<InMemoryCredentialsCache>,
@@ -2463,6 +2520,22 @@ fn read_contacts(plaintext: Vec<u8>) -> Vec<libsignal_service::models::Contact> 
         }
     }
     read
+}
+
+#[cfg(test)]
+mod group_tests {
+    use super::*;
+    use libsignal_service::groups_v2::GroupOperations;
+
+    #[test]
+    fn a_group_picture_encrypts_to_what_members_decrypt_and_the_service_takes() {
+        let picture = vec![7; GROUP_PICTURE_MAX];
+        let encrypted = encrypt_group_attribute([3; 32], group_attribute_blob::Content::Avatar(picture.clone()));
+        assert!(encrypted.len() <= 3 * 1024 * 1024);
+        let operations = |key| GroupOperations::new(GroupSecretParams::derive_from_master_key(GroupMasterKey::new(key)));
+        assert_eq!(operations([3; 32]).decrypt_avatar(&encrypted), Some(picture));
+        assert_eq!(operations([4; 32]).decrypt_avatar(&encrypted), None);
+    }
 }
 
 #[cfg(test)]

@@ -124,6 +124,11 @@ typedef struct {
     bool to_search;         // the keyboard goes to the search field, its words selected, when it is next drawn
     bool members_open;      // a group's members are listed, in this place
     gs_rect members_panel, members_button;
+    int64_t renaming;       // the group whose name is being changed, 0 for none, and the name written for it
+    char new_name[512];
+    bool to_name;           // the keyboard goes to that name, the caret at its end, when it is next drawn
+    int64_t picturing;      // the group a picture was chosen for, until the user confirms it; 0 for none
+    char picture_path[1024];
     int removing;           // the member the user asked to remove, as a place in `members`, until they confirm; -1 for none
     int64_t unread_from;    // the first message that was unread when the open conversation was opened; 0 when none was
     bool show_unread;       // it has yet to be brought into view
@@ -1637,6 +1642,8 @@ static struct {
     int nattach;
     int64_t save;
     char save_to[1024];
+    int64_t picture_of;  // the group a picture was chosen for, and its file
+    char picture[1024];
 } chosen;
 
 static void SDLCALL chose_files(void *user, const char *const *paths, int filter) {
@@ -1649,6 +1656,13 @@ static void SDLCALL chose_files(void *user, const char *const *paths, int filter
 static void SDLCALL chose_save(void *user, const char *const *paths, int filter) {
     SDL_LockMutex(chosen.lock);
     if (paths && paths[0]) chosen.save = (int64_t)(intptr_t)user, snprintf(chosen.save_to, sizeof chosen.save_to, "%s", paths[0]);
+    SDL_UnlockMutex(chosen.lock);
+    wake(NULL);
+}
+
+static void SDLCALL chose_picture(void *user, const char *const *paths, int filter) {
+    SDL_LockMutex(chosen.lock);
+    if (paths && paths[0]) chosen.picture_of = (int64_t)(intptr_t)user, snprintf(chosen.picture, sizeof chosen.picture, "%s", paths[0]);
     SDL_UnlockMutex(chosen.lock);
     wake(NULL);
 }
@@ -2265,7 +2279,8 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         if (gs_ui_button(ui, gs_cut_right(&bar, 84), c->muted ? "Unmute" : "Mute")) gsc_mute(a->core, c->id, !c->muted);
         // The disappearing timer, for a conversation with one person: its button says what it is,
         // and opens the choices under it.
-        // A group's members, listed under their button; one who administers the group may remove them.
+        // A group's members, listed under their button; one who administers the group may remove them,
+        // and above them its name and picture can be changed where the group allows it.
         if (c->kind == GSC_GROUP) {
             gs_cut_right(&bar, 8);
             gs_rect button = gs_cut_right(&bar, 100);
@@ -2273,7 +2288,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             a->members_button = button;
             float width = 320;
             // (with a line under them, for one who does not administer it, saying why they cannot be removed)
-            a->members_panel = (gs_rect){ button.x + button.w - width, button.y + button.h + 4, width, (SDL_min(a->nmembers, 12) + !c->admin) * s->row + 8 };
+            a->members_panel = (gs_rect){ button.x + button.w - width, button.y + button.h + 4, width, (SDL_min(a->nmembers, 12) + !c->admin + c->editable) * s->row + 8 };
         }
         if (c->kind == GSC_DIRECT && !open_on_irc(a)) {
             static const int choices[] = { 0, 300, 3600, 28800, 86400, 604800, 2419200 };
@@ -2523,8 +2538,23 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             if (a->conversations[i].id == a->open) c = &a->conversations[i];
         gs_rect panel = a->members_panel;
         gs_ui_fill(ui, panel, s->panel), gs_ui_frame(ui, panel, s->border);
+        float top = panel.y + 4;
+        if (c && c->editable) {
+            gs_rect row = { panel.x + 8, top + 3, panel.w - 16, s->row - 6 };
+            if (gs_ui_button(ui, gs_cut_left(&row, (row.w - 8) / 2), "Change name")) {
+                a->renaming = c->id, a->to_name = true, a->members_open = false;
+                SDL_strlcpy(a->new_name, c->title, sizeof a->new_name);
+            }
+            gs_cut_left(&row, 8);
+            if (gs_ui_button(ui, row, "Change picture")) {
+                static const SDL_DialogFileFilter pictures[] = { { "PNG and JPEG pictures", "png;jpg;jpeg" } };
+                SDL_ShowOpenFileDialog(chose_picture, (void *)(intptr_t)c->id, a->window, pictures, 1, NULL, false);
+                a->members_open = false;
+            }
+            top += s->row;
+        }
         for (int k = 0; k < SDL_min(a->nmembers, 12); k++) {
-            gs_rect at = { panel.x + 4, panel.y + 4 + k * s->row, panel.w - 8, s->row };
+            gs_rect at = { panel.x + 4, top + k * s->row, panel.w - 8, s->row };
             if (c && c->admin) {
                 gs_rect remove = gs_cut_right(&at, 76);
                 remove.y += 3, remove.h -= 6;
@@ -2533,7 +2563,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             gs_ui_text(ui, gs_inset(at, 8), a->members[k].name[0] ? a->members[k].name : "Someone without a name", s->text_px, s->text, -1);
         }
         if (c && !c->admin) {
-            gs_rect line = { panel.x + 4, panel.y + 4 + SDL_min(a->nmembers, 12) * s->row, panel.w - 8, s->row };
+            gs_rect line = { panel.x + 4, top + SDL_min(a->nmembers, 12) * s->row, panel.w - 8, s->row };
             gs_ui_text(ui, gs_inset(line, 8), "Only the group's admins can remove members.", s->small_px, s->muted, -1);
         }
         if (a->nmembers > 12) {
@@ -2567,6 +2597,45 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         for (int i = 0; i <= n && i < a->nmessages; i++) a->heights[i] = message_height(a, ui, &a->messages[i], r.w) + turn_gap(a, i) + day_gap(a, ui, i) + unread_gap(a, ui, i);
         if (n) gs_ui_flow_prepended(ui, id, n);
     }
+}
+
+// Asks for a group's new name, and whether a picture just chosen is to be a group's: over the whole
+// window, since a file dialog may be answered after another conversation was opened.
+static void group_questions(app *a, gs_ui *ui) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    const gsc_conversation *c = NULL;
+    for (int i = 0; i < a->nconversations; i++)
+        if (a->conversations[i].id == (a->renaming ? a->renaming : a->picturing)) c = &a->conversations[i];
+    if (!c) { a->renaming = a->picturing = 0; return; }
+    if (a->renaming) {
+        gs_rect box = gs_inset(gs_ui_modal_begin(ui, 420, 3 * s->row + 60), 20);
+        // (asked before the field is drawn, which would take the key to give up the keyboard)
+        bool cancel = gs_ui_key(ui, SDLK_ESCAPE, 0);
+        gs_ui_text(ui, gs_cut_top(&box, s->row), "The group's name, for everyone in it", s->text_px, s->text, -1);
+        // (from the frame after the click or key that opened this, as the message field is given it: in
+        // that one the field lets go of the keyboard for a press elsewhere, and Enter is no answer yet)
+        bool opening = a->to_name;
+        if (opening && (a->held || a->pressed)) wake(NULL);
+        else if (opening) gs_ui_focus(ui, "group-name"), gs_ui_textarea_select(ui, "group-name", (int)strlen(a->new_name), (int)strlen(a->new_name)), a->to_name = false;
+        gs_ui_input(ui, gs_cut_top(&box, s->row), "group-name", a->new_name, sizeof a->new_name, "Name", GS_UI_KEEP);
+        gs_rect row = gs_cut_bottom(&box, s->row);
+        bool save = gs_ui_button_primary(ui, gs_cut_right(&row, 84), "Save") || gs_ui_key(ui, SDLK_RETURN, 0) || gs_ui_key(ui, SDLK_KP_ENTER, 0);
+        gs_cut_right(&row, 10);
+        cancel |= gs_ui_button(ui, gs_cut_right(&row, 84), "Cancel");
+        gs_ui_modal_end(ui);
+        save &= !opening;
+        if (save && !cancel && a->new_name[0] && strcmp(a->new_name, c->title)) gsc_rename_group(a->core, c->id, a->new_name);
+        if (cancel || (save && a->new_name[0])) a->renaming = 0, wake(NULL);
+        return;
+    }
+    const char *name = a->picture_path;
+    for (const char *p = name; *p; p++)
+        if (*p == '/' || *p == '\\') name = p + 1;
+    char question[700];
+    snprintf(question, sizeof question, "Make %.200s the picture of \"%.200s\"? Everyone in the group sees it.", name, c->title);
+    int answer = gs_ui_confirm(ui, question, "Use it", "Cancel", false);
+    if (answer > 0) gsc_set_group_picture(a->core, c->id, a->picture_path);
+    if (answer) a->picturing = 0;
 }
 
 static void frame(app *a, gs_ui *ui) {
@@ -2628,6 +2697,7 @@ static void frame(app *a, gs_ui *ui) {
         gs_ui_disable(ui, false, false);
     }
     rest_gifs(a);
+    if ((a->renaming || a->picturing) && a->removing < 0 && !a->update_asked) group_questions(a, ui);
     // A test build asks once, on its first run, before it looks for any update.
     if (a->update_asked) {
         char question[700];
@@ -3135,7 +3205,8 @@ int main(int argc, char **argv) {
         SDL_LockMutex(chosen.lock);
         for (int i = 0; i < chosen.nattach && a.nattach < MAX_ATTACH; i++) memcpy(a.attach[a.nattach++], chosen.attach[i], sizeof a.attach[0]);
         if (chosen.save) gsc_attachment_save(a.core, chosen.save, chosen.save_to);
-        chosen.nattach = 0, chosen.save = 0;
+        if (chosen.picture_of) a.picturing = chosen.picture_of, memcpy(a.picture_path, chosen.picture, sizeof a.picture_path);
+        chosen.nattach = 0, chosen.save = 0, chosen.picture_of = 0;
         SDL_UnlockMutex(chosen.lock);
         drain_events(&a);
         // A click on a notification brings the window forward on that conversation.
