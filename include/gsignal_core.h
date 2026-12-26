@@ -117,6 +117,7 @@ void gsc_update_enable(bool on);
 // The build this program is (a commit's short hash), as the update server names it: set once, before
 // any other call, and "unknown" otherwise.
 void gsc_set_build(const char *build);
+extern const char gink_build[];  // the name to give it, from the file tools/build-core writes
 const char *gsc_build(void);
 
 // Each look for updates also reports, unless gsc_report_use(false) says not to, a random number

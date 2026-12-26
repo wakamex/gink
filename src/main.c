@@ -26,7 +26,6 @@
 #include "gs_sound.h"
 #include "gs_ui.h"
 #include "gs_video.h"
-#include "gink_build.h"
 #include "gsignal_core.h"
 #include "key.h"
 #include "table.h"
@@ -2887,7 +2886,7 @@ int main(int argc, char **argv) {
     double after = 5;
     int scroll_frames = 0, width = 900, height = 600;
     bool offscreen = false, watched = false, hidden = false;
-    gsc_set_build(GINK_BUILD);
+    gsc_set_build(gink_build);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else if (!strcmp(argv[i], "--shot") && i + 1 < argc) shot = argv[++i];

@@ -21,16 +21,17 @@ case "$rust_target" in
     export "CC_$env_target=$root/tools/zig-cc" "AR_$env_target=$root/tools/zig-ar"
     ;;
 esac
-# The commit the build was made from, with a + when files differed from it, goes in a header for the C
+# The commit the build was made from, with a + when files differed from it, goes in a C file of the
 # programs, which tell the core: named in the core itself, each commit would have all of it built again.
 # (one given from outside, by a test of updating, is kept)
 if [ -z "${GINK_BUILD:-}" ]; then
     GINK_BUILD=$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo unknown)
     git -C "$root" diff --quiet 2>/dev/null || GINK_BUILD="$GINK_BUILD+"
 fi
-named="$root/core/target/$zig_target/gink_build.h"
+named="$root/core/target/$zig_target/gink_build.c"
 mkdir -p "$(dirname "$named")"
-echo "#define GINK_BUILD \"$GINK_BUILD\"" | cmp -s - "$named" || echo "#define GINK_BUILD \"$GINK_BUILD\"" > "$named"
+line="extern const char gink_build[]; const char gink_build[] = \"$GINK_BUILD\";"
+echo "$line" | cmp -s - "$named" || echo "$line" > "$named"
 unset GINK_BUILD
 [ "$profile" = release ] && set -- --release || set --
 # (a target directory per zig target: Cargo does not know that the same Rust target with another

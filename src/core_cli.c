@@ -39,7 +39,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "gink_build.h"
 #include "gsignal_core.h"
 #include "key.h"
 
@@ -154,7 +153,7 @@ static void obey(gsc_core *core, char *line) {
 int main(int argc, char **argv) {
     const char *data = NULL, *to = NULL, *text = NULL, *read = NULL, *typing = NULL, *reset = NULL, *irc = NULL;
     double seconds = -1;
-    gsc_set_build(GINK_BUILD);
+    gsc_set_build(gink_build);
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--data") && i + 1 < argc) data = argv[++i];
         else if (!strcmp(argv[i], "--seconds") && i + 1 < argc) seconds = SDL_atof(argv[++i]);

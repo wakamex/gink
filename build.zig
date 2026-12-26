@@ -54,7 +54,7 @@ pub fn build(b: *std.Build) void {
         const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip, .pic = true });
         mod.addCSourceFiles(.{ .root = b.path("src"), .files = &.{ "main.c", "key.c", "table.c" }, .flags = flags });
         mod.addIncludePath(b.path("include"));
-        mod.addIncludePath(b.path(b.fmt("core/target/{s}", .{zig_target})));  // gink_build.h, from tools/build-core
+        mod.addCSourceFile(.{ .file = b.path(b.fmt("core/target/{s}/gink_build.c", .{zig_target})), .flags = flags });  // from tools/build-core
         mod.linkLibrary(gesso);
         mod.addObjectFile(b.path(b.fmt("core/target/{s}/{s}/{s}/libgsignal_core.a", .{ zig_target, rust_target, profile })));
         for ([_][]const u8{ "log", "dl", "m" }) |lib| mod.linkSystemLibrary(lib, .{});
@@ -79,7 +79,7 @@ pub fn build(b: *std.Build) void {
         });
         mod.addCSourceFiles(.{ .root = b.path("src"), .files = files, .flags = flags });
         mod.addIncludePath(b.path("include"));
-        mod.addIncludePath(b.path(b.fmt("core/target/{s}", .{zig_target})));  // gink_build.h, from tools/build-core
+        mod.addCSourceFile(.{ .file = b.path(b.fmt("core/target/{s}/gink_build.c", .{zig_target})), .flags = flags });  // from tools/build-core
         mod.linkLibrary(gesso);
         mod.addObjectFile(b.path(b.fmt("core/target/{s}/{s}/{s}/libgsignal_core.a", .{ zig_target, rust_target, profile })));
         mod.linkSystemLibrary("unwind", .{});  // Rust's standard library walks the stack with it
