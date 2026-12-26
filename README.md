@@ -72,6 +72,7 @@ The first run shows a code to scan with the phone, under Signal's settings for l
 ## Tests
 
 ```sh
+zig build test
 cd core && cargo test --locked -p signal-client -p signal-store -p gsignal_core
 GINK_LIVE=1 python3 -m unittest -v tests.test_signal_live
 ```

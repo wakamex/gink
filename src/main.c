@@ -28,6 +28,7 @@
 #include "gs_video.h"
 #include "gsignal_core.h"
 #include "key.h"
+#include "table.h"
 
 #define MAX_ACCOUNTS 8
 #define MAX_CONVERSATIONS 1024
@@ -166,6 +167,7 @@ typedef struct {
     // a drag may run across several.
     struct { int64_t id; int from, to; } picked[MAX_MESSAGES];
     int npicked;
+    int64_t cell_pressed;   // the message with a table in a cell of which this frame's press selected something, as a double click does
     SDL_Cursor *across, *arrow;
     int64_t asked[MAX_ATTACH * 8];  // attachments the user asked to have fetched in this run
     int nasked;
@@ -1328,6 +1330,13 @@ static int span_fonts(const app *a, gs_fontset **out) {
     return SPAN_FONTS;
 }
 
+// What a message's text with a table in it is drawn with: the same fonts, and each one's bold for a header.
+static table_look table_look_of(const app *a, gs_ui *ui, gs_fontset *const *fonts, gs_fontset **head, const gs_ui_text_span *spans, int nspans) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    head[SPAN_PLAIN] = head[SPAN_BOLD] = fonts[SPAN_BOLD], head[SPAN_ITALIC] = head[SPAN_BOTH] = fonts[SPAN_BOTH], head[SPAN_CODE] = fonts[SPAN_CODE];
+    return (table_look){ fonts, head, SPAN_FONTS, spans, nspans, s->text_px, s->small_px };
+}
+
 // The stretches a message's text is drawn in: where its sender's styles and its links begin and end,
 // each with its font, colour and background. link_of gives the link of each span, or -1. Returns how many.
 static int text_spans(const app *a, gs_ui *ui, const gsc_message *m, const char *body, const gs_ui_text_range *links, int nlinks, gs_ui_text_span *out, int *link_of) {
@@ -1402,13 +1411,14 @@ static float message_height(const app *a, gs_ui *ui, const gsc_message *m, float
     unsigned slot = (unsigned)(key ^ key >> 32) % SDL_arraysize(kept);
     if (!m->text[0]) {
     } else if (kept[slot].key == key) text = kept[slot].height;
-    else if (m->styles[0]) {
+    else if (m->styles[0] || table_in(shown)) {
         // (styled text is measured in its fonts, which may be wider than the plain one)
         static gs_ui_text_span spans[MAX_SPANS];
         int link_of[MAX_SPANS];
-        gs_fontset *fonts[SPAN_FONTS];
-        int nfonts = span_fonts(a, fonts), n = text_spans(a, ui, m, body_of(a, m), NULL, 0, spans, link_of);
-        text = gs_ui_text_spans_height(ui, body_of(a, m), s->text_px, inner, fonts, nfonts, spans, n);
+        gs_fontset *fonts[SPAN_FONTS], *head[SPAN_FONTS];
+        int nfonts = span_fonts(a, fonts), n = text_spans(a, ui, m, shown, NULL, 0, spans, link_of);
+        table_look look = table_look_of(a, ui, fonts, head, spans, n);
+        text = table_in(shown) ? table_text_height(ui, shown, inner, &look) : gs_ui_text_spans_height(ui, shown, s->text_px, inner, fonts, nfonts, spans, n);
         kept[slot].key = key, kept[slot].height = text;
     } else {
         text = gs_ui_text_height(ui, body_of(a, m), s->text_px, inner);
@@ -2112,13 +2122,19 @@ body:
         int was_from = from, was_to = to;
         char id[40];
         snprintf(id, sizeof id, "text-%lld", (long long)m->id);
-        if (m->styles[0]) {
+        bool tables = table_in(body);
+        if (m->styles[0] || tables) {
             // (the sender's bold, italic, struck-through and monospaced parts, in their own fonts)
             static gs_ui_text_span spans[MAX_SPANS];
             int link_of[MAX_SPANS];
-            gs_fontset *fonts[SPAN_FONTS];
+            gs_fontset *fonts[SPAN_FONTS], *head[SPAN_FONTS];
             int nfonts = span_fonts(a, fonts), n = text_spans(a, ui, m, body, links, nlinks, spans, link_of), span = -1;
-            gs_ui_text_spans(ui, row, id, body, s->text_px, s->text, fonts, nfonts, spans, n, &from, &to, &span);
+            table_look look = table_look_of(a, ui, fonts, head, spans, n);
+            if (tables) {
+                if (a->pressed) from = to = 0;  // (a press begins anew, and what it selects is told apart from what was)
+                table_text(ui, row, a->within, "bodies", id, body, s->text, &look, &from, &to, &span);
+                if (a->pressed && from != to) a->cell_pressed = m->id;
+            } else gs_ui_text_spans(ui, row, id, body, s->text_px, s->text, fonts, nfonts, spans, n, &from, &to, &span);
             clicked = span >= 0 && span < n ? link_of[span] : -1;
         } else gs_ui_text_select(ui, row, id, body, s->text_px, s->text, links, nlinks, &from, &to, &clicked);
         if (from != was_from || to != was_to) select_in(a, m->id, from, to);
@@ -2432,6 +2448,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
     a->show_found = a->show_unread = false;
     gs_ui_rows rows = gs_ui_flow(ui, r, id, a->nmessages, a->heights);
     gs_ui_select_group(ui, "bodies");  // (the messages' texts are selected across as one)
+    a->cell_pressed = 0;
     gs_ui_clip(ui, &r);
     a->within = r;
     // (in a conversation with one person, a sender without a name is that person)
@@ -2495,7 +2512,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
     // reach, and a press anywhere but on a message's text ends it everywhere.
     bool began = gs_ui_select_began(ui, "bodies");
     for (int k = a->npicked - 1; k >= 0 && (began || a->pressed); k--) {
-        bool drawn = false;
+        bool drawn = a->picked[k].id == a->cell_pressed;
         for (int i = rows.first; began && i < rows.end; i++) drawn |= a->messages[i].id == a->picked[k].id;
         if (!drawn) a->picked[k] = a->picked[--a->npicked];
     }

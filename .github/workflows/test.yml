@@ -38,6 +38,8 @@ jobs:
       - name: Run the core's tests
         working-directory: core
         run: cargo test --locked -p signal-client -p signal-store -p gsignal_core
+      - name: Run the window code's tests
+        run: zig build test
       - name: Build the program and its driver for Linux
         run: zig build
       - name: Build the program for Windows from this system

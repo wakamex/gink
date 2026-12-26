@@ -24,6 +24,13 @@ pub fn build(b: *std.Build) void {
     // (-Dstrip=false keeps the symbols of a release build, for reading a crash: on Windows as a .pdb beside the program)
     const strip = b.option(bool, "strip", "Leave out debugging symbols (default: in every build but a debug one)") orelse (optimize != .debug);
 
+    // The window's code that can be tried without a window or the core.
+    const tests = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    tests.addCSourceFiles(.{ .files = &.{ "tests/test_table.c", "src/table.c" }, .flags = flags });
+    tests.addIncludePath(b.path("src"));
+    tests.linkLibrary(gesso);
+    b.step("test", "Run the window code's tests").dependOn(&b.addRunArtifact(b.addExecutable(.{ .name = "test-table", .root_module = tests })).step);
+
     // The core, for Rust's name of the same target.
     const rust_target = b.fmt("{s}-{s}", .{ @tagName(t.cpu.arch), switch (t.os.tag) {
         .linux => if (android) "linux-android" else "unknown-linux-gnu",
@@ -45,7 +52,7 @@ pub fn build(b: *std.Build) void {
     // packs it with the fonts into an APK.
     if (android) {
         const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip, .pic = true });
-        mod.addCSourceFiles(.{ .root = b.path("src"), .files = &.{ "main.c", "key.c" }, .flags = flags });
+        mod.addCSourceFiles(.{ .root = b.path("src"), .files = &.{ "main.c", "key.c", "table.c" }, .flags = flags });
         mod.addIncludePath(b.path("include"));
         mod.linkLibrary(gesso);
         mod.addObjectFile(b.path(b.fmt("core/target/{s}/{s}/{s}/libgsignal_core.a", .{ zig_target, rust_target, profile })));
@@ -62,7 +69,7 @@ pub fn build(b: *std.Build) void {
     }
     // Two programs over the same core: the app, and gink-core, which drives the core from a terminal.
     var exes: [2]*std.Build.Step.Compile = undefined;
-    for ([_][]const u8{ "gink", "gink-core" }, [_][]const []const u8{ &.{ "main.c", "key.c" }, &.{ "core_cli.c", "key.c" } }, &exes) |name, files, *out| {
+    for ([_][]const u8{ "gink", "gink-core" }, [_][]const []const u8{ &.{ "main.c", "key.c", "table.c" }, &.{ "core_cli.c", "key.c" } }, &exes) |name, files, *out| {
         const mod = b.createModule(.{
             .target = target,
             .optimize = optimize,
