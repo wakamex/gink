@@ -1065,10 +1065,11 @@ static void hit_list(app *a, gs_ui *ui, gs_rect r) {
 // Narrower than this, the window shows the list or one conversation, filling it, with a way back.
 #define NARROW 560
 
-// A muted conversation's unread messages are counted in grey and its name is not lit, as Telegram and
-// WhatsApp show them, unless one of them mentions the account.
-static bool quiet(const gsc_conversation *c) {
-    return c->muted && !c->unread_mentions;
+// A muted conversation shows no count of its unread messages and its name is not lit; its row is
+// greyed, by what is behind it drawn over it in part.
+static void grey_muted(gs_ui *ui, const gsc_conversation *c, gs_rect row, SDL_FColor behind) {
+    behind.a = 0.4f;
+    if (c->muted) gs_ui_fill(ui, row, behind);
 }
 
 // The list drawn as pictures alone, each with its count of unread messages on its corner.
@@ -1081,14 +1082,16 @@ static void conversation_icons(app *a, gs_ui *ui, gs_rect r) {
     for (int i = rows.first; i < rows.end; i++) {
         const gsc_conversation *c = &a->conversations[a->listed[i]];
         gs_rect row = { r.x, rows.y + i * row_h, r.w, row_h };
-        if (c->id == a->open) gs_ui_fill(ui, row, s->raised);
-        avatar(a, ui, c, gs_inset(row, 8), c->id == a->open ? s->raised : s->background);
-        if (!c->unread) continue;
+        SDL_FColor behind = c->id == a->open ? s->raised : s->background;
+        if (c->id == a->open) gs_ui_fill(ui, row, behind);
+        avatar(a, ui, c, gs_inset(row, 8), behind);
+        grey_muted(ui, c, row, behind);
+        if (!c->unread || c->muted) continue;
         char count[16];
         snprintf(count, sizeof count, c->unread > 99 ? "99+" : "%d", c->unread);
         float w = gs_ui_text_width(ui, count, s->small_px) + 8, h = gs_ui_line_height(ui, s->small_px);
         gs_rect badge = { row.x + row.w - w - 2, row.y + 2, w, h };
-        gs_ui_fill(ui, badge, quiet(c) ? s->muted : s->accent);
+        gs_ui_fill(ui, badge, s->accent);
         gs_ui_text(ui, badge, count, s->small_px, s->accent_text, 0);
     }
     gs_ui_clip(ui, NULL);
@@ -1115,29 +1118,32 @@ static void conversation_list(app *a, gs_ui *ui, gs_rect r) {
     gs_ui_clip(ui, &r);
     for (int i = rows.first; i < rows.end; i++) {
         const gsc_conversation *c = &a->conversations[a->listed[i]];
-        gs_rect row = { r.x, rows.y + i * row_h, r.w, row_h };
-        if (c->id == a->open) gs_ui_fill(ui, row, s->raised);
+        gs_rect row = { r.x, rows.y + i * row_h, r.w, row_h }, whole = row;
+        SDL_FColor behind = c->id == a->open ? s->raised : s->background;
+        if (c->id == a->open) gs_ui_fill(ui, row, behind);
         // (the picture takes the row's height as it is, and the name and preview the room beside it)
         row = gs_inset(row, 8);
-        avatar(a, ui, c, gs_cut_left(&row, row.h), c->id == a->open ? s->raised : s->background);
+        avatar(a, ui, c, gs_cut_left(&row, row.h), behind);
         gs_cut_left(&row, 8), row.y -= 4, row.h += 8;
         gs_rect top = gs_cut_top(&row, row.h / 2);
-        if (c->unread) {
+        bool unread = c->unread && !c->muted;
+        if (unread) {
             char count[16];
             snprintf(count, sizeof count, "%d", c->unread);
             gs_rect badge = gs_cut_right(&top, gs_ui_text_width(ui, count, s->small_px) + 12);
-            gs_ui_fill(ui, badge, quiet(c) ? s->muted : s->accent);
+            gs_ui_fill(ui, badge, s->accent);
             gs_ui_text(ui, badge, count, s->small_px, s->accent_text, 0);
             gs_cut_right(&top, 6);
         }
         if (c->muted) gs_cut_right(&top, 6), gs_ui_text(ui, gs_cut_right(&top, gs_ui_text_width(ui, "muted", s->small_px)), "muted", s->small_px, s->muted, 1);
         if (c->request) gs_cut_right(&top, 6), gs_ui_text(ui, gs_cut_right(&top, gs_ui_text_width(ui, "request", s->small_px)), "request", s->small_px, s->warning, 1);
-        gs_ui_text(ui, top, c->title, s->text_px, c->unread && !quiet(c) ? s->accent : s->text, -1);
+        gs_ui_text(ui, top, c->title, s->text_px, unread ? s->accent : s->text, -1);
         char preview[256];  // (the newest message's beginning, on one line)
         snprintf(preview, sizeof preview, c->last_sender[0] ? "%s: %s" : "%s%s", c->last_sender[0] ? c->last_sender : "", c->last_text);
         for (char *p = preview; *p; p++)
             if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
         gs_ui_text(ui, row, preview, s->small_px, s->muted, -1);
+        grey_muted(ui, c, whole, behind);
     }
     gs_ui_clip(ui, NULL);
     gs_ui_list_end(ui);
