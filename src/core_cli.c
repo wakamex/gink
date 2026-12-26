@@ -151,7 +151,7 @@ static void obey(gsc_core *core, char *line) {
 }
 
 int main(int argc, char **argv) {
-    const char *data = NULL, *to = NULL, *text = NULL, *read = NULL, *typing = NULL, *reset = NULL, *irc = NULL;
+    const char *data = NULL, *to = NULL, *text = NULL, *read = NULL, *typing = NULL, *reset = NULL, *irc = NULL, *nostr = NULL;
     double seconds = -1;
     gsc_set_build(gink_build);
     for (int i = 1; i < argc; i++) {
@@ -162,9 +162,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--typing") && i + 1 < argc) typing = argv[++i];
         else if (!strcmp(argv[i], "--reset") && i + 1 < argc) reset = argv[++i];
         else if (!strcmp(argv[i], "--add-irc") && i + 1 < argc) irc = argv[++i];
+        else if (!strcmp(argv[i], "--add-nostr") && i + 1 < argc) nostr = argv[++i];
         else data = NULL, i = argc;
     }
-    if (!data) return fprintf(stderr, "usage: gink-core --data DIR [--add-irc ADDRESS] [--seconds N] [--send TITLE TEXT] [--typing TITLE] [--reset TITLE] [--read TITLE]\n"), 2;
+    if (!data) return fprintf(stderr, "usage: gink-core --data DIR [--add-irc ADDRESS] [--add-nostr ENV] [--seconds N] [--send TITLE TEXT] [--typing TITLE] [--reset TITLE] [--read TITLE]\n"), 2;
 
     char dir[1024], *error = NULL;
     uint8_t key[GSC_KEY_LEN];
@@ -176,11 +177,13 @@ int main(int argc, char **argv) {
     if (!core) return fprintf(stderr, "%s\n", error), 1;
     gsc_account accounts[8];
     int naccounts = gsc_accounts(core, accounts, 8);
+    // (a Nostr secret key is taken from the environment variable named, as other programs can see arguments)
+    if (nostr && (!SDL_getenv(nostr) || gsc_account_add(core, "nostr", SDL_getenv(nostr)) == -1)) return fprintf(stderr, "%s holds no Nostr secret key\n", nostr), 1;
     // (an IRC bouncer's account is added once; a profile with no account and none asked for links Signal)
     bool has_irc = false;
     for (int i = 0; i < naccounts && i < 8; i++) has_irc |= !strcmp(accounts[i].protocol, "irc");
     if (irc && !has_irc) gsc_account_add(core, "irc", irc);
-    else if (!irc && naccounts == 0) gsc_account_add(core, "signal", "gink");
+    else if (!irc && !nostr && naccounts == 0) gsc_account_add(core, "signal", "gink");
 
     nconversations = gsc_conversations(core, conversations, 1024);
     for (int c = 0; c < nconversations && c < 1024; c++) printf("listed %s %s\n", conversations[c].request ? "request" : conversations[c].kind == GSC_GROUP ? "group" : "direct", conversations[c].title);

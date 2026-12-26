@@ -1,0 +1,5 @@
+#!/bin/sh
+# Tries which public Nostr relays carry private messages, with keys made for it and thrown away, and
+# prints a line for each: tools/relay-check [--rounds N] [wss://RELAY...]. Without relays it tries the
+# list in core/examples/relay_check.rs, which says what is tried. It takes under a minute.
+exec cargo run --quiet --locked --manifest-path "$(dirname "$0")/../core/Cargo.toml" --example relay_check -- "$@"

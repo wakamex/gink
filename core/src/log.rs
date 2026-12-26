@@ -64,7 +64,9 @@ struct Warnings;
 
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        *metadata.level() <= tracing::Level::WARN
+        // (the Nostr library reports every try at a relay that is down, every few seconds: nostr.rs
+        // says itself which are connected)
+        *metadata.level() <= tracing::Level::WARN && !metadata.target().starts_with("nostr_sdk")
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)

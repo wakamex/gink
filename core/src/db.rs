@@ -245,6 +245,18 @@ UPDATE accounts SET storage_version = NULL;
     "ALTER TABLE conversations ADD COLUMN editable INTEGER NOT NULL DEFAULT 0;",
     // Whether an IRC account's messages from earlier builds have been put as they are kept now.
     "ALTER TABLE accounts ADD COLUMN tidied INTEGER NOT NULL DEFAULT 0;",
+    // The service's own name for a message, where it has one apart from its sender and time (Nostr's
+    // event id), and the servers an account receives from, with when each last gave all it held.
+    "
+ALTER TABLE messages ADD COLUMN remote_id TEXT;
+CREATE INDEX messages_by_remote_id ON messages (remote_id) WHERE remote_id IS NOT NULL;
+CREATE TABLE servers (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    url TEXT NOT NULL,
+    synced_ms INTEGER NOT NULL DEFAULT 0,   -- 0 for one that never has
+    PRIMARY KEY (account_id, url)
+);
+",
 ];
 
 pub struct Account {
@@ -753,11 +765,17 @@ impl Db {
         Ok(sqlx::query_scalar("SELECT accepted FROM conversations WHERE id = ?").bind(conversation).fetch_optional(&self.0).await?.unwrap_or(true))
     }
 
-    /// Holds a conversation apart as a request, when it is with a person the account's owner has
-    /// no dealings with and nothing has been written in it yet. Returns whether it did.
+    /// Accepts a conversation by itself, as a group is: nobody in it counts as known for that.
+    pub async fn accept_conversation(&self, conversation: i64) -> sqlx::Result<bool> {
+        let done = sqlx::query("UPDATE conversations SET accepted = 1 WHERE id = ? AND accepted = 0").bind(conversation).execute(&self.0).await?;
+        Ok(done.rows_affected() > 0)
+    }
+
+    /// Holds a conversation apart as a request, when `sender`, who writes in it first, is a person
+    /// the account's owner has no dealings with. Returns whether it did.
     pub async fn hold_if_unasked(&self, conversation: i64, sender: &str) -> sqlx::Result<bool> {
         let done = sqlx::query(
-            "UPDATE conversations SET accepted = 0 WHERE id = ?1 AND kind = 0 AND accepted = 1
+            "UPDATE conversations SET accepted = 0 WHERE id = ?1 AND accepted = 1
                AND NOT EXISTS (SELECT 1 FROM messages WHERE conversation_id = ?1)
                AND NOT EXISTS (SELECT 1 FROM people p WHERE p.account_id = conversations.account_id AND p.key = ?2 AND p.accepted = 1)",
         )
@@ -1295,6 +1313,48 @@ impl Db {
 
     pub async fn forget_message(&self, message: i64) -> sqlx::Result<()> {
         sqlx::query("DELETE FROM messages WHERE id = ?").bind(message).execute(&self.0).await.map(|_| ())
+    }
+
+    /// The account's message with this name of the service's.
+    pub async fn message_by_remote_id(&self, account: i64, remote_id: &str) -> sqlx::Result<Option<Target>> {
+        let row = sqlx::query(sqlx::AssertSqlSafe(format!("{} WHERE c.account_id = ? AND m.remote_id = ?", Self::TARGET))).bind(account).bind(remote_id).fetch_optional(&self.0).await?;
+        Ok(row.map(Self::target))
+    }
+
+    pub async fn remote_id(&self, message: i64) -> sqlx::Result<Option<String>> {
+        Ok(sqlx::query_scalar("SELECT remote_id FROM messages WHERE id = ?").bind(message).fetch_optional(&self.0).await?.flatten())
+    }
+
+    pub async fn set_remote_id(&self, message: i64, remote_id: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE messages SET remote_id = ? WHERE id = ?").bind(remote_id).bind(message).execute(&self.0).await.map(|_| ())
+    }
+
+    /// Has a message disappear at a time its sender set, read or not.
+    pub async fn set_expires(&self, message: i64, at_ms: i64) -> sqlx::Result<()> {
+        sqlx::query("UPDATE messages SET expires_ms = ? WHERE id = ?").bind(at_ms).bind(message).execute(&self.0).await.map(|_| ())
+    }
+
+    /// (url, when it last gave all it held) of the servers an account receives from.
+    pub async fn servers(&self, account: i64) -> sqlx::Result<Vec<(String, i64)>> {
+        let rows = sqlx::query("SELECT url, synced_ms FROM servers WHERE account_id = ? ORDER BY url").bind(account).fetch_all(&self.0).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// Replaces the servers an account receives from; one it had already keeps its time.
+    pub async fn set_servers(&self, account: i64, urls: &[String]) -> sqlx::Result<()> {
+        let held = self.servers(account).await?;
+        let mut tx = self.0.begin().await?;
+        for (url, _) in held.iter().filter(|(url, _)| !urls.contains(url)) {
+            sqlx::query("DELETE FROM servers WHERE account_id = ? AND url = ?").bind(account).bind(url).execute(&mut *tx).await?;
+        }
+        for url in urls {
+            sqlx::query("INSERT OR IGNORE INTO servers (account_id, url) VALUES (?, ?)").bind(account).bind(url).execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
+
+    pub async fn set_synced(&self, account: i64, url: &str, at_ms: i64) -> sqlx::Result<()> {
+        sqlx::query("UPDATE servers SET synced_ms = ?3 WHERE account_id = ?1 AND url = ?2").bind(account).bind(url).bind(at_ms).execute(&self.0).await.map(|_| ())
     }
 
     pub async fn mark_read_elsewhere(&self, account: i64, sender: &str, sent_ms: i64, now_ms: i64) -> sqlx::Result<Option<i64>> {

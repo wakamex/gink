@@ -19,7 +19,7 @@ Signal's own desktop program is built on [Electron](https://www.electronjs.org/)
 - It shows a message sooner. Both programs record when they store each message, and `tools/arrival-lag` pairs the records on one Windows machine. Over 35 messages that arrived on 2026-10-13 while both were connected, gink had every one first, by a median of 1.6 s. One second of that is fixed: Signal Desktop stores a message 1.02 s after taking it off its connection.
 - A changed profile picture shows on its owner's next message. Signal Desktop looks when a conversation is opened, and otherwise every few days.
 - A photo is sent without its location, camera and time, and with every pixel as it was. Signal Desktop removes the same things by encoding the picture again, scaled down.
-- The same window holds [Internet Relay Chat (IRC)](https://ircv3.net/) networks and [Matrix](https://matrix.org/) accounts beside Signal, in one list of conversations.
+- The same window holds [Nostr](https://nostr.com/) private messages and [Internet Relay Chat (IRC)](https://ircv3.net/) networks beside Signal, in one list of conversations.
 
 ### From the other unofficial clients
 
@@ -48,9 +48,21 @@ Some limits belong to Signal's own programs and not to the protocol: another pro
 | Of a message's files, only the first is shown unless they are pictures or videos: a message with three sound files shows one player | `isAudio` in `ts/util/Attachment.std.ts` looks at the first file alone, and `Message.dom.tsx` draws that one | Shows every file of a message it receives. Sends pictures and videos together with the text, and each other file as a message of its own |
 | A message being written takes at most 32 files | `ts/state/ducks/composer.preload.ts` stops adding at 32 | Takes at most 32 as well |
 
+## Nostr
+
+gink is also a client for private messages on Nostr, with one person and in groups, as [0xchat](https://0xchat.com/) and other programs that follow [NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md) send them. Choose Add account in the status bar and paste the account's secret key, which starts with `nsec1`; it is kept in gink's encrypted database. Whoever holds that key is the account, on every device that has it, and it cannot be changed or taken back.
+
+- Messages are looked for on the relays, the servers that hold them, that the account publishes for the purpose. What they still hold from before gink was added comes too, counted as read.
+- What is sent from gink shows in the account's other programs, and the other way round. What was read on one is not known to the others, as Nostr has no such notice.
+- A group is the set of people a message goes to. gink shows and answers groups others began; it cannot begin one, or a conversation with someone new, yet.
+- Someone the account has never written to is held as a request until accepted or answered.
+- Text and replies are sent. Files, reactions and profile pictures are not there yet: a file that arrives is only mentioned.
+- gink publishes nothing but messages: the account's profile and its list of relays stay as its other programs have them. A person who publishes no relays for messages cannot be written to, and gink says so.
+- Not every public relay keeps private messages: some refuse them, and some say they took them and do not have them afterwards. `tools/relay-check` tries a list of them, or those it is given, with keys it throws away, and prints what each took and gave back.
+
 ## IRC
 
-gink is also a client for an [IRC](https://en.wikipedia.org/wiki/IRC) bouncer such as [soju](https://soju.im/), a server that stays on the IRC networks and keeps their history while gink is closed, so a phone and a computer can both be the same person there. Add one with Add IRC in the status bar, or `--add-irc ADDRESS`, giving the bouncer's address as `ircs://USER:PASSWORD@HOST:PORT?sha256=FINGERPRINT`. The fingerprint is the SHA-256 of the bouncer's certificate, `openssl x509 -in cert.pem -outform DER | sha256sum`, which gink takes in place of a certificate authority's, as a bouncer on a home network has none. `irc://` without TLS is for a bouncer on the same machine.
+gink is also a client for an [IRC](https://en.wikipedia.org/wiki/IRC) bouncer such as [soju](https://soju.im/), a server that stays on the IRC networks and keeps their history while gink is closed, so a phone and a computer can both be the same person there. Add one with Add account in the status bar, or `--add-irc ADDRESS`, giving the bouncer's address as `ircs://USER:PASSWORD@HOST:PORT?sha256=FINGERPRINT`. The fingerprint is the SHA-256 of the bouncer's certificate, `openssl x509 -in cert.pem -outform DER | sha256sum`, which gink takes in place of a certificate authority's, as a bouncer on a home network has none. `irc://` without TLS is for a bouncer on the same machine.
 
 gink speaks only standard [IRCv3](https://ircv3.net/): SASL to sign in, the list of networks the bouncer holds (`soju.im/bouncer-networks`), the history of what came while it was closed (`draft/chathistory`), and what was read on another client (`draft/read-marker`). A channel is a group conversation and a person a direct one. A line that starts with `/me`, `/join`, `/part`, `/msg` or `/nick` is that command, and `//` starts a line with a slash. IRC carries text alone, so its conversations have no files, reactions, replies, edits or timers.
 

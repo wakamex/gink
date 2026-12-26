@@ -2,6 +2,7 @@
 
 mod db;
 mod irc;
+mod nostr;
 mod log;
 mod shared;
 mod signal;
@@ -178,10 +179,11 @@ pub unsafe extern "C" fn gsc_key_new(key: *mut u8) -> c_int {
 }
 
 fn start(shared: &Arc<Shared>, commands: &mut HashMap<i64, mpsc::UnboundedSender<Command>>, id: i64, protocol: &str, device_name: &str, label: &str) -> bool {
-    // (an IRC account's device name is its bouncer's address)
+    // (an IRC account's device name is its bouncer's address, and a Nostr account's its secret key)
     let (protocol, spawn): (&'static str, fn(Arc<Shared>, i64, String) -> mpsc::UnboundedSender<Command>) = match protocol {
         "signal" => ("signal", signal::spawn),
         "irc" => ("irc", irc::spawn),
+        "nostr" => ("nostr", nostr::spawn),
         _ => return false,
     };
     let status = Status { protocol, label: label.to_owned(), state: State::Connecting, last_received_ms: 0, undecryptable: 0, error: String::new() };
@@ -258,8 +260,17 @@ pub unsafe extern "C" fn gsc_account_add(core: *mut Core, protocol: *const c_cha
     let core = unsafe { &mut *core };
     let protocol = unsafe { CStr::from_ptr(protocol) }.to_string_lossy();
     let device_name = unsafe { CStr::from_ptr(device_name) }.to_string_lossy();
-    if protocol != "signal" && protocol != "irc" {
-        return -1;
+    match &*protocol {
+        "signal" | "irc" => {},
+        // (one key is one account: added again, it would receive everything twice)
+        "nostr" => {
+            let Ok(key) = nostr::public_key(&device_name) else { return -1 };
+            let held = core.runtime.block_on(core.shared.db.accounts()).unwrap_or_default();
+            if held.iter().any(|a| a.protocol == "nostr" && nostr::public_key(&a.device_name).as_ref() == Ok(&key)) {
+                return -2;
+            }
+        },
+        _ => return -1,
     }
     let Ok(id) = core.runtime.block_on(core.shared.db.add_account(&protocol, &device_name)) else { return -1 };
     start(&core.shared, &mut core.commands, id, &protocol, &device_name, "");
@@ -568,7 +579,8 @@ pub unsafe extern "C" fn gsc_accept(core: *mut Core, conversation: i64) {
     let core = unsafe { &mut *core };
     let Ok(Some((account, key, kind))) = core.runtime.block_on(core.shared.db.conversation_key(conversation)) else { return };
     // (accepted here at once, online or not; the account's other devices are told when it is online)
-    if kind != 0 || !core.runtime.block_on(core.shared.db.accept_person(account, &key)).unwrap_or(false) {
+    let db = &core.shared.db;
+    if !core.runtime.block_on(async { if kind == 0 { db.accept_person(account, &key).await } else { db.accept_conversation(conversation).await } }).unwrap_or(false) {
         return;
     }
     core.shared.push(Event::Conversations);

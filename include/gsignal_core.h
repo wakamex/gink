@@ -51,8 +51,10 @@ typedef struct {
     const char *error;         // the last error, or ""
 } gsc_account;
 
-// Adds an account and starts signing it in as a device called device_name. Returns its id, or -1
-// for an unknown protocol.
+// Adds an account and starts signing it in as a device called device_name. Returns its id, -1
+// for an unknown protocol or what cannot sign in, or -2 for an account that is here already.
+// For "nostr", device_name is the account's secret key, nsec1... or in hex, and may be followed by the
+// addresses of the relays to use in place of the usual ones, with spaces between.
 // For "irc", device_name is the address of the IRC bouncer, irc[s]://USER:PASSWORD@HOST:PORT[?sha256=FINGERPRINT].
 int64_t gsc_account_add(gsc_core *core, const char *protocol, const char *device_name);
 // Writes up to max accounts to out and returns how many there are in all.

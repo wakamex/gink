@@ -198,9 +198,11 @@ typedef struct {
     int selected;           // the row selected in the conversation list, a place in `listed`
     int64_t open;           // the conversation whose messages are shown, 0 for none
     bool narrow;            // the window has room for the list or a conversation, not both (a phone held upright)
-    bool adding_irc;        // the field for an IRC bouncer's address is open under the status bar
+    int adding;             // the field that adds an account is open under the status bar: 0 no, 1 for Nostr, 2 for IRC
+    const char *add_error;  // why the last one was not added, or NULL
+    bool to_sign_in;        // the field is given the keyboard in the frame after the click that opened it, which would take it away
     bool settings_open;     // in a narrow window, the settings are shown on a row under the status bar
-    char irc_address[512];
+    char sign_in[512];      // what is typed there, a secret key or an address with a password: wiped once used
     bool focused;           // the window has the keyboard: only then is what it shows counted as read
     // The code to show while an account waits to be linked.
     int64_t code_account;
@@ -490,6 +492,15 @@ static void apply_settings(app *a, gs_ui *ui, bool keep) {
     SDL_SaveFile(a->settings_path, text, n);
 }
 
+// Opens the field that adds an account, for Nostr (1) or IRC (2), or closes it (0). What was typed in
+// it is a secret, and is wiped.
+static void open_adding(app *a, gs_ui *ui, int adding) {
+    SDL_memset(a->sign_in, 0, sizeof a->sign_in);
+    a->adding = adding, a->add_error = NULL, a->to_sign_in = adding;
+    if (adding) wake(NULL);
+    else gs_ui_focus(ui, NULL);
+}
+
 // One row per account: who it is, how its connection is, and what last went wrong. A client that has
 // stopped receiving should say so here instead of looking idle.
 // The settings, drawn from the right of a row of the status bar: the size of the text and, with
@@ -510,10 +521,10 @@ static bool settings_row(app *a, gs_ui *ui, gs_rect *at) {
     gs_ui_number(ui, size, "font-size", &a->font_size, FONT_MIN, FONT_MAX, 1, 0);
     changed = a->font_size != before;
     gs_cut_right(&row, 16);
-    // Another account: an IRC bouncer, by its address (see gsc_account_add).
-    gs_rect add = gs_cut_right(&row, gs_ui_text_width(ui, "Add IRC", s->small_px));
-    gs_ui_text(ui, add, "Add IRC", s->small_px, gs_ui_hovered(ui, add) || a->adding_irc ? s->accent : s->muted, 1);
-    if (gs_ui_clicked(ui, add)) a->adding_irc = !a->adding_irc, gs_ui_focus(ui, "irc-address");
+    // Another account, beside Signal's (see add_account).
+    gs_rect add = gs_cut_right(&row, gs_ui_text_width(ui, "Add account", s->small_px));
+    gs_ui_text(ui, add, "Add account", s->small_px, gs_ui_hovered(ui, add) || a->adding ? s->accent : s->muted, 1);
+    if (gs_ui_clicked(ui, add)) open_adding(a, ui, !a->adding);
     gs_cut_right(&row, 16);
     // The rest of the choices and the figures for judging them are drawn only when the settings
     // file says "controls 1": the font, the colours, the room between lines, the font's height and
@@ -598,6 +609,38 @@ static bool settings_row(app *a, gs_ui *ui, gs_rect *at) {
     return changed;
 }
 
+// The row that adds an account: which kind it is, and the one thing that signs it in, a Nostr secret
+// key or an IRC bouncer's address with its password. The key is only ever dots: it is pasted, and
+// whoever sees it on a shared screen has the account for good.
+static void add_account(app *a, gs_ui *ui, gs_rect *r) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    gs_rect row = gs_cut_top(r, s->row + 8);
+    gs_ui_fill(ui, row, s->panel);
+    row = gs_inset(row, 4);
+    if (a->to_sign_in && !gs_ui_clicked(ui, a->area)) gs_ui_focus(ui, "sign-in"), a->to_sign_in = false;
+    gs_rect nostr = gs_cut_left(&row, 72), irc = gs_cut_left(&row, 56), add = gs_cut_right(&row, 72);
+    if (a->adding == 1 ? gs_ui_button_primary(ui, nostr, "Nostr") : gs_ui_button(ui, nostr, "Nostr")) open_adding(a, ui, 1);
+    if (a->adding == 2 ? gs_ui_button_primary(ui, irc, "IRC") : gs_ui_button(ui, irc, "IRC")) open_adding(a, ui, 2);
+    gs_cut_left(&row, 8), gs_cut_right(&row, 8);
+    const char *hint = a->adding == 1 ? "Your secret key, which starts with nsec1" : "ircs://USER:PASSWORD@HOST:PORT?sha256=FINGERPRINT";
+    if (gs_ui_input(ui, row, "sign-in", a->sign_in, sizeof a->sign_in, hint, a->adding == 1 ? GS_UI_MASKED : GS_UI_MASKED | GS_UI_REVEAL)) a->add_error = NULL;
+    if ((gs_ui_button(ui, add, "Add") || gs_ui_key(ui, SDLK_RETURN, 0)) && a->sign_in[0]) {
+        // (without the spaces or line ending a paste from a file may bring)
+        char *typed = a->sign_in;
+        while (SDL_isspace((unsigned char)*typed)) typed++;
+        for (size_t n = strlen(typed); n && SDL_isspace((unsigned char)typed[n - 1]); n--) typed[n - 1] = 0;
+        int64_t added = gsc_account_add(a->core, a->adding == 1 ? "nostr" : "irc", typed);
+        if (added > 0) open_adding(a, ui, 0);
+        else a->add_error = added == -2 ? "That account is here already." : a->adding == 1 ? "That is not a Nostr secret key: one starts with nsec1. (npub1 is the public one, which cannot sign in.)" : "It was not added.";
+    }
+    if (gs_ui_key(ui, SDLK_ESCAPE, 0) && !a->sign_in[0]) open_adding(a, ui, 0);
+    if (a->adding && a->add_error) {
+        gs_rect line = gs_cut_top(r, s->row);
+        gs_ui_fill(ui, line, s->panel);
+        gs_ui_text(ui, gs_inset(line, 8), a->add_error, s->small_px, s->warning, -1);
+    }
+}
+
 // Renames a file, trying again for up to ten seconds: on Windows an antivirus holds a file it is
 // scanning, a freshly written one in particular, and a rename in that time fails.
 static bool rename_patiently(const char *from, const char *to) {
@@ -658,24 +701,7 @@ static void health(app *a, gs_ui *ui, gs_rect *r) {
         row = gs_inset(row, 8), row.y -= 8, row.h += 16;
         if (settings_row(a, ui, &row)) apply_settings(a, ui, true), wake(NULL);
     }
-    // (the address holds the bouncer's password, so it is shown only while typed)
-    if (a->adding_irc) {
-        gs_rect row = gs_cut_top(r, s->row + 8);
-        gs_ui_fill(ui, row, s->panel);
-        row = gs_inset(row, 4);
-        gs_rect add = gs_cut_right(&row, 72);
-        gs_cut_right(&row, 8);
-        gs_ui_input(ui, row, "irc-address", a->irc_address, sizeof a->irc_address, "ircs://USER:PASSWORD@HOST:PORT?sha256=FINGERPRINT", GS_UI_MASKED | GS_UI_REVEAL);
-        if ((gs_ui_button(ui, add, "Add") || gs_ui_key(ui, SDLK_RETURN, 0)) && a->irc_address[0]) {
-            // (without the spaces or line ending a paste from a file may bring)
-            char *address = a->irc_address;
-            while (SDL_isspace((unsigned char)*address)) address++;
-            for (size_t n = strlen(address); n && SDL_isspace((unsigned char)address[n - 1]); n--) address[n - 1] = 0;
-            gsc_account_add(a->core, "irc", address);
-            SDL_memset(a->irc_address, 0, sizeof a->irc_address), a->adding_irc = false;
-        }
-        if (gs_ui_key(ui, SDLK_ESCAPE, 0) && !a->irc_address[0]) a->adding_irc = false;
-    }
+    if (a->adding) add_account(a, ui, r);
 }
 
 #define CODE_LIFE_S 90
@@ -2154,13 +2180,13 @@ body:
     return gs_ui_clicked(ui, *anchor) ? ROW_MENU : ROW_NOTHING;
 }
 
-// Whether the open conversation is on an IRC account, which has no reactions, replies, edits,
-// deletions, files or timers: plain lines of text.
-static bool open_on_irc(const app *a) {
+// Whether the open conversation is on an account of this protocol. Only Signal has reactions, edits,
+// deletions, files and timers here; Nostr has text and replies, and IRC plain lines of text.
+static bool open_on(const app *a, const char *protocol) {
     for (int i = 0; i < a->nconversations; i++)
         if (a->conversations[i].id == a->open)
             for (int k = 0; k < a->naccounts; k++)
-                if (a->accounts[k].id == a->conversations[i].account) return !strcmp(a->accounts[k].protocol, "irc");
+                if (a->accounts[k].id == a->conversations[i].account) return !strcmp(a->accounts[k].protocol, protocol);
     return false;
 }
 
@@ -2179,10 +2205,10 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     int nlines = 0, take_back = -1, reply = -1, copy = -1, edit = -1, delete = -1, resend = -1, reveal = -1, change_again = -1, change_drop = -1;
     // A message that no one has received can only be sent again or thrown away.
     bool unsent = m->outgoing && m->status < GSC_SENT;
-    // (on IRC a message is only copied, or sent again: no reactions row either)
-    bool irc = open_on_irc(a), plain = unsent || irc;
+    // (beside Signal a message is only copied, sent again, or on Nostr replied to: no reactions row either)
+    bool signal = open_on(a, "signal"), plain = unsent || !signal;
     if (m->reaction[0]) lines[take_back = nlines++] = "Remove my reaction";
-    if (!plain) lines[reply = nlines++] = "Reply";
+    if (!unsent && !open_on(a, "irc")) lines[reply = nlines++] = "Reply";
     if (m->text[0]) lines[copy = nlines++] = "Copy text";
     if (m->hidden[0]) lines[reveal = nlines++] = a->revealed == m->id ? "Cover the spoiler" : "Show the spoiler";
     if (m->status == GSC_NOT_SENT && m->outgoing) lines[resend = nlines++] = "Send again";
@@ -2190,7 +2216,7 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     if (m->changing == 2) lines[change_again = nlines++] = "Send the change again", lines[change_drop = nlines++] = "Drop the change";
     if (m->outgoing) {
         if (!plain) lines[edit = nlines++] = "Edit";
-        if (unsent || !irc) lines[delete = nlines++] = unsent ? "Discard" : "Delete for everyone";
+        if (unsent || signal) lines[delete = nlines++] = unsent ? "Discard" : "Delete for everyone";
     }
     float cell = plain ? 0 : s->row + 4, width = plain ? 0 : cell * 6 + 8;
     for (int i = 0; i < nlines; i++) width = SDL_max(width, gs_ui_text_width(ui, lines[i], s->text_px) + 24);
@@ -2310,9 +2336,9 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             a->members_button = button;
             float width = 320;
             // (with a line under them, for one who does not administer it, saying why they cannot be removed)
-            a->members_panel = (gs_rect){ button.x + button.w - width, button.y + button.h + 4, width, (SDL_min(a->nmembers, 12) + !c->admin + c->editable) * s->row + 8 };
+            a->members_panel = (gs_rect){ button.x + button.w - width, button.y + button.h + 4, width, (SDL_min(a->nmembers, 12) + (!c->admin && open_on(a, "signal")) + c->editable) * s->row + 8 };
         }
-        if (c->kind == GSC_DIRECT && !open_on_irc(a)) {
+        if (c->kind == GSC_DIRECT && open_on(a, "signal")) {
             static const int choices[] = { 0, 300, 3600, 28800, 86400, 604800, 2419200 };
             static const char *const names[] = { "Off", "5 minutes", "1 hour", "8 hours", "1 day", "1 week", "4 weeks" };
             int now = gsc_timer(a->core, c->id), shown = -1;
@@ -2342,11 +2368,14 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             if (gs_ui_button(ui, gs_cut_right(&notice, 84), "Accept")) gsc_accept(a->core, c->id);
             gs_cut_right(&notice, 8);
             gs_ui_clip(ui, &notice);
-            gs_ui_text_wrapped(ui, notice, "Not someone you have written to. Until you accept or reply, they are not told that you read this or are typing.", s->small_px, s->warning);
+            const char *said = open_on(a, "signal") ? "Not someone you have written to. Until you accept or reply, they are not told that you read this or are typing." : "Not someone you have written to. Accept or reply to keep this among your conversations.";
+            gs_ui_text_wrapped(ui, notice, said, s->small_px, s->warning);
             gs_ui_clip(ui, NULL);
         }
     }
-    bool files = !open_on_irc(a);  // (IRC carries text alone)
+    // (elsewhere text alone is sent, so files pasted or dropped there are put aside)
+    bool files = open_on(a, "signal");
+    if (!files && a->nattach) clear_attached(a);
     float field_w = r.w - 16 - 72 - 8 - (files ? 72 + 8 : 0);
     gs_rect compose = gs_inset(gs_cut_bottom(&r, gs_ui_textarea_height(ui, a->draft, field_w, 6) + 16), 8);
     gs_rect button = gs_cut_right(&compose, 72);
@@ -2585,7 +2614,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             }
             gs_ui_text(ui, gs_inset(at, 8), a->members[k].name[0] ? a->members[k].name : "Someone without a name", s->text_px, s->text, -1);
         }
-        if (c && !c->admin) {
+        if (c && !c->admin && open_on(a, "signal")) {
             gs_rect line = { panel.x + 4, top + SDL_min(a->nmembers, 12) * s->row, panel.w - 8, s->row };
             gs_ui_text(ui, gs_inset(line, 8), "Only the group's admins can remove members.", s->small_px, s->muted, -1);
         }
@@ -2681,6 +2710,8 @@ static void frame(app *a, gs_ui *ui) {
     if (!a->naccounts) {
         gs_rect button = { r.x + (r.w - 220) / 2, r.y + (r.h - s->row) / 2, 220, s->row };
         if (gs_ui_button(ui, button, "Link a Signal account")) gsc_account_add(a->core, "signal", "gink");
+        button.y += s->row + 8;
+        if (gs_ui_button(ui, button, "Add a Nostr or IRC account")) open_adding(a, ui, 1);
     } else if (waiting) {
         sign_in(a, ui, r);
     } else if ((a->narrow = r.w < NARROW)) {
