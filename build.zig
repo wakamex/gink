@@ -52,7 +52,7 @@ pub fn build(b: *std.Build) void {
     // packs it with the fonts into an APK.
     if (android) {
         const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true, .strip = strip, .pic = true });
-        mod.addCSourceFiles(.{ .root = b.path("src"), .files = &.{ "main.c", "key.c", "table.c" }, .flags = flags });
+        mod.addCSourceFiles(.{ .root = b.path("src"), .files = &.{ "main.c", "key.c", "start.c", "table.c" }, .flags = flags });
         mod.addIncludePath(b.path("include"));
         mod.addCSourceFile(.{ .file = b.path(b.fmt("core/target/{s}/gink_build.c", .{zig_target})), .flags = flags });  // from tools/build-core
         mod.linkLibrary(gesso);
@@ -70,7 +70,7 @@ pub fn build(b: *std.Build) void {
     }
     // Two programs over the same core: the app, and gink-core, which drives the core from a terminal.
     var exes: [2]*std.Build.Step.Compile = undefined;
-    for ([_][]const u8{ "gink", "gink-core" }, [_][]const []const u8{ &.{ "main.c", "key.c", "table.c" }, &.{ "core_cli.c", "key.c" } }, &exes) |name, files, *out| {
+    for ([_][]const u8{ "gink", "gink-core" }, [_][]const []const u8{ &.{ "main.c", "key.c", "start.c", "table.c" }, &.{ "core_cli.c", "key.c" } }, &exes) |name, files, *out| {
         const mod = b.createModule(.{
             .target = target,
             .optimize = optimize,

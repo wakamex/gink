@@ -57,7 +57,7 @@ const IDENTITY_CHANGED: i64 = 2;
 /// Something that happened in a conversation and is not a message: a call, a member joining, a new timer.
 const EVENT: i64 = 4;
 /// Attachments up to this size are fetched as they arrive.
-const FETCH_MAX: i64 = 32 << 20;
+pub const FETCH_MAX: i64 = 32 << 20;
 /// What a message replied to shows of a long text.
 pub const QUOTE_MAX: usize = 200;
 /// A message is tried this many times, this far apart, before it is left for the user to send again.
@@ -341,6 +341,7 @@ async fn session(shared: &Arc<Shared>, account: i64, device_name: &str, commands
                     shared.update(account, |s| s.error = result.err().unwrap_or_default());
                 }
                 // (the user asked, so the limit on how often the core does it by itself does not apply)
+                Some(Command::Fetch) => shared.fetch.notify_one(),
                 Some(Command::ResetSession { key }) => {
                     let result = match ServiceId::parse_from_service_id_string(&key) {
                         Some(person @ ServiceId::Aci(_)) => client.send_session_reset(&person, now_ms() as u64).await.map_err(text),
@@ -912,7 +913,7 @@ async fn fetch_avatars(shared: &Arc<Shared>, account: i64, client: &mut Client) 
 
 /// Fetches the account's attachments that wait for it, and says so in their conversations.
 async fn fetch_attachments(shared: &Arc<Shared>, account: i64, client: &Client) {
-    for (id, conversation, message, pointer) in shared.db.pending_attachments(account, FETCH_MAX).await.unwrap_or_default() {
+    for (id, conversation, message, pointer) in shared.db.pending_attachments(account, FETCH_MAX, true).await.unwrap_or_default() {
         let fetched = match AttachmentPointer::decode(&pointer[..]) {
             Ok(pointer) => client.get_attachment(&pointer).await.ok(),
             Err(_) => None,

@@ -257,6 +257,21 @@ CREATE TABLE servers (
     PRIMARY KEY (account_id, url)
 );
 ",
+    // Reactions as events of their own (Nostr's), each with its id, by which it can be taken back;
+    // `reactions` shows the newest of each person's that was not.
+    "
+CREATE TABLE reaction_events (
+    id INTEGER PRIMARY KEY,
+    message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    remote_id TEXT NOT NULL,
+    sender TEXT NOT NULL,           -- '' for the account
+    emoji TEXT NOT NULL,
+    sent_ms INTEGER NOT NULL,
+    taken_back INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (remote_id, message_id)
+);
+CREATE INDEX reaction_events_by_message ON reaction_events (message_id);
+",
 ];
 
 pub struct Account {
@@ -480,6 +495,27 @@ impl Db {
     pub async fn add_account(&self, protocol: &str, device_name: &str) -> sqlx::Result<i64> {
         let done = sqlx::query("INSERT INTO accounts (protocol, device_name) VALUES (?, ?)").bind(protocol).bind(device_name).execute(&self.0).await?;
         Ok(done.last_insert_rowid())
+    }
+
+    /// Removes an account with all that is kept of it, and writes over what held it.
+    pub async fn remove_account(&self, id: i64) -> sqlx::Result<()> {
+        let mut connection = self.0.acquire().await?;
+        sqlx::raw_sql("PRAGMA secure_delete = ON").execute(&mut *connection).await?;
+        sqlx::query("DELETE FROM accounts WHERE id = ?").bind(id).execute(&mut *connection).await?;
+        // (the journal too, as far as others that are reading allow it now)
+        sqlx::raw_sql("PRAGMA wal_checkpoint(TRUNCATE)").execute(&mut *connection).await?;
+        Ok(())
+    }
+
+    /// The people in the conversations the user has accepted, by key.
+    pub async fn accepted_people(&self, account: i64) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar(
+            "SELECT key FROM conversations WHERE account_id = ?1 AND kind = 0 AND accepted
+             UNION SELECT m.key FROM members m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = ?1 AND c.accepted",
+        )
+        .bind(account)
+        .fetch_all(&self.0)
+        .await
     }
 
     pub async fn set_account_label(&self, id: i64, label: &str) -> sqlx::Result<()> {
@@ -1053,6 +1089,39 @@ impl Db {
         Ok(())
     }
 
+    /// Keeps a reaction that is an event of its own, once, and shows its sender's newest.
+    pub async fn add_reaction_event(&self, message: i64, remote_id: &str, sender: &str, emoji: &str, sent_ms: i64) -> sqlx::Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO reaction_events (message_id, remote_id, sender, emoji, sent_ms) VALUES (?, ?, ?, ?, ?)").bind(message).bind(remote_id).bind(sender).bind(emoji).bind(sent_ms).execute(&self.0).await?;
+        self.show_reaction(message, sender).await
+    }
+
+    /// The person who gave a reaction takes it back. Returns the message it was given to, if there is one.
+    pub async fn take_reaction_back(&self, account: i64, remote_id: &str, sender: &str) -> sqlx::Result<Option<i64>> {
+        let message = sqlx::query_scalar(
+            "UPDATE reaction_events SET taken_back = 1 WHERE remote_id = ?2 AND sender = ?3
+               AND message_id IN (SELECT m.id FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = ?1) RETURNING message_id",
+        )
+        .bind(account)
+        .bind(remote_id)
+        .bind(sender)
+        .fetch_optional(&self.0)
+        .await?;
+        if let Some(message) = message {
+            self.show_reaction(message, sender).await?;
+        }
+        Ok(message)
+    }
+
+    async fn show_reaction(&self, message: i64, sender: &str) -> sqlx::Result<()> {
+        let newest: Option<String> = sqlx::query_scalar("SELECT emoji FROM reaction_events WHERE message_id = ? AND sender = ? AND taken_back = 0 ORDER BY sent_ms DESC, id DESC LIMIT 1").bind(message).bind(sender).fetch_optional(&self.0).await?;
+        self.react(message, sender, &newest.unwrap_or_default()).await
+    }
+
+    /// The ids of the reactions the account gave a message and has not taken back.
+    pub async fn own_reaction_events(&self, message: i64) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar("SELECT remote_id FROM reaction_events WHERE message_id = ? AND sender = '' AND taken_back = 0 ORDER BY id").bind(message).fetch_all(&self.0).await
+    }
+
     pub async fn add_attachment(&self, a: &NewAttachment<'_>) -> sqlx::Result<()> {
         sqlx::query("INSERT INTO attachments (message_id, content_type, file_name, size, width, height, voice, looped, pointer, bytes) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
             .bind(a.message)
@@ -1084,15 +1153,17 @@ impl Db {
     }
 
     /// The account's attachments that wait to be fetched, being of at most `max_size` bytes or asked
-    /// for: (id, conversation, pointer).
-    pub async fn pending_attachments(&self, account: i64, max_size: i64) -> sqlx::Result<Vec<(i64, i64, i64, Vec<u8>)>> {
+    /// for: (id, conversation, message, pointer). Without `strangers`, those in a conversation the
+    /// user has not accepted wait to be asked for too.
+    pub async fn pending_attachments(&self, account: i64, max_size: i64, strangers: bool) -> sqlx::Result<Vec<(i64, i64, i64, Vec<u8>)>> {
         let rows = sqlx::query(
             "SELECT a.id, m.conversation_id, a.message_id, a.pointer FROM attachments a JOIN messages m ON m.id = a.message_id JOIN conversations c ON c.id = m.conversation_id
-             WHERE c.account_id = ? AND a.bytes IS NULL AND a.pointer IS NOT NULL AND a.attempts < ? AND (a.size <= ? OR a.wanted) ORDER BY a.id",
+             WHERE c.account_id = ? AND a.bytes IS NULL AND a.pointer IS NOT NULL AND a.attempts < ? AND ((a.size <= ? AND (c.accepted OR ?)) OR a.wanted) ORDER BY a.id",
         )
         .bind(account)
         .bind(FETCH_ATTEMPTS)
         .bind(max_size)
+        .bind(strangers)
         .fetch_all(&self.0)
         .await?;
         Ok(rows.iter().map(|r| (r.get(0), r.get(1), r.get(2), r.get(3))).collect())
@@ -1108,6 +1179,22 @@ impl Db {
             .bind(size.map(|s| s.1))
             .execute(&self.0)
             .await?;
+        Ok(())
+    }
+
+    /// Corrects what an attachment was said to be: its size, or its type when one is given.
+    pub async fn set_attachment_kind(&self, id: i64, size: i64, content_type: Option<&str>) -> sqlx::Result<()> {
+        sqlx::query("UPDATE attachments SET size = ?2, content_type = COALESCE(?3, content_type) WHERE id = ?1").bind(id).bind(size).bind(content_type).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Where the file of a message sent from here was left, once it has been.
+    pub async fn left_at(&self, message: i64) -> sqlx::Result<Option<Vec<u8>>> {
+        Ok(sqlx::query_scalar("SELECT pointer FROM attachments WHERE message_id = ? ORDER BY id LIMIT 1").bind(message).fetch_optional(&self.0).await?.flatten())
+    }
+
+    pub async fn set_left_at(&self, message: i64, pointer: &[u8]) -> sqlx::Result<()> {
+        sqlx::query("UPDATE attachments SET pointer = ?2 WHERE message_id = ?1").bind(message).bind(pointer).execute(&self.0).await?;
         Ok(())
     }
 

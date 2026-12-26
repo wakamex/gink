@@ -43,7 +43,7 @@ typedef enum {
 
 typedef struct {
     int64_t id;
-    const char *protocol;      // "signal" or "irc"
+    const char *protocol;      // "signal", "nostr" or "irc"
     const char *label;         // the account's own name for itself, such as a phone number; "" until known
     gsc_account_state state;
     int64_t last_received_ms;  // when anything last arrived, in Unix milliseconds; 0 for never
@@ -54,9 +54,13 @@ typedef struct {
 // Adds an account and starts signing it in as a device called device_name. Returns its id, -1
 // for an unknown protocol or what cannot sign in, or -2 for an account that is here already.
 // For "nostr", device_name is the account's secret key, nsec1... or in hex, and may be followed by the
-// addresses of the relays to use in place of the usual ones, with spaces between.
+// addresses of the relays to use in place of the usual ones, and http addresses of file servers, with
+// spaces between.
 // For "irc", device_name is the address of the IRC bouncer, irc[s]://USER:PASSWORD@HOST:PORT[?sha256=FINGERPRINT].
 int64_t gsc_account_add(gsc_core *core, const char *protocol, const char *device_name);
+// Removes an account that is not Signal's from this device, with its key and every message kept of it;
+// what its service holds stays there. False for a Signal account, or when it could not be removed.
+bool gsc_account_remove(gsc_core *core, int64_t account);
 // Writes up to max accounts to out and returns how many there are in all.
 int gsc_accounts(gsc_core *core, gsc_account *out, int max);
 
@@ -100,6 +104,13 @@ const void *gsc_writer_picture(gsc_core *core, int64_t message, size_t *len);
 // The conversation in which an account writes notes to itself, which its other devices show too;
 // 0 until the account has signed in once.
 int64_t gsc_note_to_self(gsc_core *core, int64_t account);
+
+// The conversation of a Nostr account with the people in `keys`, their public keys (npub1..., or in
+// hex) with spaces or commas between, and those of the `nwith` conversations with one person in
+// `with`. It is made if there is none; more than one person make a group, which title names unless it
+// is "". Nobody is told until something is written. Returns 0 when nobody is named or something in
+// keys is no key; else a GSC_EVENT_CONVERSATIONS follows.
+int64_t gsc_start(gsc_core *core, int64_t account, const int64_t *with, int nwith, const char *keys, const char *title);
 
 // What is being written in a conversation and not yet sent is kept in the database, so that it is
 // there after the program has been closed or has stopped: its text, and in `files` the paths of
@@ -245,14 +256,16 @@ typedef struct {
 // Sends text to a conversation, as a reply to the message reply_to when that is not 0, with the
 // nfiles files at the paths in files and the nmentions mentions; the text may be "" when there are
 // files. Pictures and videos go together with the text; any other file goes in a message of its
-// own after them, since Signal's own programs show only the first such file of a message. Each
+// own after them, since Signal's own programs show only the first such file of a message. On Nostr
+// each file is a message of its own, encrypted and left on a public file server. Each
 // message is stored at once, as GSC_WAITING, and appears through a GSC_EVENT_MESSAGE;
 // it is sent when the account is online, and a GSC_EVENT_CONVERSATION follows each change of its
 // status. A file that cannot be read appears as the account's error, and nothing is stored.
 void gsc_send(gsc_core *core, int64_t conversation, const char *text, int64_t reply_to, const char *const *files, int nfiles, const gsc_mention *mentions, int nmentions);
 
 // A file that came with a message. Files are fetched by the core as their messages arrive, up to
-// 32 MB each, and kept in its database; a GSC_EVENT_CONVERSATION follows when one's state changes.
+// 32 MB each, and kept in its database; on Nostr, where fetching one tells a server its sender chose
+// the user's address, only once the conversation is accepted. A GSC_EVENT_CONVERSATION follows when one's state changes.
 typedef enum {
     GSC_ATTACHMENT_WAITING,   // not fetched yet: on its way, or over 32 MB and waiting to be asked for
     GSC_ATTACHMENT_HERE,
@@ -273,14 +286,14 @@ typedef struct {
 // Writes up to max of a message's attachments to out and returns how many it has.
 int gsc_attachments(gsc_core *core, int64_t message, gsc_attachment *out, int max);
 // Fetches an attachment the core did not fetch by itself, because it is over 32 MB or fetching it
-// was given up. A GSC_EVENT_CONVERSATION follows when it is here or has failed again.
+// was given up, or because its conversation is not accepted. A GSC_EVENT_CONVERSATION follows when it is here or has failed again.
 void gsc_attachment_fetch(gsc_core *core, int64_t attachment);
 // An attachment's bytes, valid until the next call, with their count in *len; NULL when not held.
 const void *gsc_attachment_data(gsc_core *core, int64_t attachment, size_t *len);
 // Writes an attachment's bytes to a file. False when they are not held or the file cannot be written.
 bool gsc_attachment_save(gsc_core *core, int64_t attachment, const char *path);
 
-// These three change a message for everyone in its conversation and show through a
+// These three change a message (on Nostr there is only the first) for everyone in its conversation and show through a
 // GSC_EVENT_CONVERSATION once sent. A person has one reaction to a message: emoji replaces the
 // account's, and "" takes it away. Only the account's own messages can be edited or deleted, and
 // the service refuses an edit of a message more than a day old.

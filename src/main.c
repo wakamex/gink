@@ -28,6 +28,7 @@
 #include "gs_video.h"
 #include "gsignal_core.h"
 #include "key.h"
+#include "start.h"
 #include "table.h"
 
 #define MAX_ACCOUNTS 8
@@ -201,6 +202,9 @@ typedef struct {
     int adding;             // the field that adds an account is open under the status bar: 0 no, 1 for Nostr, 2 for IRC
     const char *add_error;  // why the last one was not added, or NULL
     bool to_sign_in;        // the field is given the keyboard in the frame after the click that opened it, which would take it away
+    int64_t leaving;        // the account the user is asked about removing, 0 for none
+    start_question start;
+    int64_t started;        // the conversation it led to, opened in the frame after
     bool settings_open;     // in a narrow window, the settings are shown on a row under the status bar
     char sign_in[512];      // what is typed there, a secret key or an address with a password: wiped once used
     bool focused;           // the window has the keyboard: only then is what it shows counted as read
@@ -681,6 +685,19 @@ static void health(app *a, gs_ui *ui, gs_rect *r) {
                 if (a->conversations[c].id == id) a->query[0] = 0, open_conversation(a, c, MESSAGES_FIRST), a->to_draft = true;
         }
         if (signal) gs_cut_right(&row, 16);
+        // The way out of the others, and on Nostr, which has no list of contacts, to writing to someone new.
+        if (!signal && (!a->narrow || a->settings_open)) {
+            gs_rect remove = gs_cut_right(&row, gs_ui_text_width(ui, "Remove", s->small_px));
+            gs_ui_text(ui, remove, "Remove", s->small_px, gs_ui_hovered(ui, remove) ? s->accent : s->muted, 1);
+            if (gs_ui_clicked(ui, remove)) a->leaving = ac->id, wake(NULL);
+            gs_cut_right(&row, 16);
+        }
+        if (!strcmp(ac->protocol, "nostr")) {
+            gs_rect start = gs_cut_right(&row, gs_ui_text_width(ui, "New message", s->small_px));
+            gs_ui_text(ui, start, "New message", s->small_px, gs_ui_hovered(ui, start) ? s->accent : s->muted, 1);
+            if (gs_ui_clicked(ui, start)) start_ask(&a->start, ac->id), wake(NULL);
+            gs_cut_right(&row, 16);
+        }
         if (changed) apply_settings(a, ui, true), wake(NULL);  // (the next frame is drawn with what was chosen)
         // (the account's state alone: its number, its last arrival and its count of undecryptable
         // messages are in the log and in the conversations themselves)
@@ -733,6 +750,23 @@ static void sign_in(app *a, gs_ui *ui, gs_rect r) {
     for (int y = 0; y < a->code_size; y++)
         for (int x = 0; x < a->code_size; x++)
             if (a->code[y * a->code_size + x]) gs_ui_fill(ui, (gs_rect){ box.x + (x + 4) * m, box.y + (y + 4) * m, m, m }, (SDL_FColor){ 0, 0, 0, 1 });
+}
+
+// Whether the open conversation is on an account of this protocol. Only Signal has edits, deletions
+// and timers here; Nostr has text, files, replies and reactions, and IRC plain lines of text.
+static bool open_on(const app *a, const char *protocol) {
+    for (int i = 0; i < a->nconversations; i++)
+        if (a->conversations[i].id == a->open)
+            for (int k = 0; k < a->naccounts; k++)
+                if (a->accounts[k].id == a->conversations[i].account) return !strcmp(a->accounts[k].protocol, protocol);
+    return false;
+}
+
+// Whether the open conversation is with someone the user has not accepted.
+static bool request_open(const app *a) {
+    for (int i = 0; i < a->nconversations; i++)
+        if (a->conversations[i].id == a->open) return a->conversations[i].request;
+    return false;
 }
 
 // Tells the open conversation the user stopped typing, if it was told they started.
@@ -1997,6 +2031,8 @@ static void files_rows(app *a, gs_ui *ui, const gsc_message *m, gs_rect *row) {
         picture_tile(a, ui, &all[i], (gs_rect){ line.x, line.y, w, h });
         if (j >= 0) picture_tile(a, ui, &all[j], (gs_rect){ line.x + w + PICTURE_GAP, line.y, w2, h }), i = j;
     }
+    // (the core fetches nothing by itself that someone not accepted sends over Nostr)
+    bool held_back = open_on(a, "nostr") && request_open(a);
     for (int i = 0; i < n; i++, f++) {
         if (pictured(f)) continue;
         if (filmed(f)) {
@@ -2010,11 +2046,12 @@ static void files_rows(app *a, gs_ui *ui, const gsc_message *m, gs_rect *row) {
         gs_rect line = gs_cut_top(row, s->row);
         char label[200], size[24];
         size_text(f->size, size, sizeof size);
-        bool large = f->size > FETCHED_UNASKED, asked = false;
+        if (!f->size) size[0] = 0;  // (not said by the sender, and not known before it is here)
+        bool large = f->size > FETCHED_UNASKED || held_back, asked = false;
         for (int k = 0; k < a->nasked; k++) asked |= a->asked[k] == f->id;
         snprintf(label, sizeof label, "%s  %s%s", f->name[0] ? f->name : f->type, size,
                  f->state == GSC_ATTACHMENT_FAILED ? "  could not be fetched" : f->state == GSC_ATTACHMENT_HERE ? "" : large && !asked ? "  not fetched" : "  fetching");
-        // One the core left alone, for its size or after failing, is fetched when the user asks.
+        // One the core left alone, for its size or its sender or after failing, is fetched when the user asks.
         if ((f->state == GSC_ATTACHMENT_FAILED || (f->state == GSC_ATTACHMENT_WAITING && large)) && !asked) {
             gs_rect fetch = gs_cut_right(&line, 64);
             fetch.y += 3, fetch.h -= 6;
@@ -2121,7 +2158,7 @@ static row_asked message_row(app *a, gs_ui *ui, const gsc_message *m, gs_rect ro
 body:
     if (m->reply_to) {
         char quoted[200];
-        one_line(quoted, sizeof quoted, "Reply to %s: %s", m->reply_to[0] ? m->reply_to : "me", m->reply_text);
+        one_line(quoted, sizeof quoted, "Reply to %s: %s", m->reply_to[0] ? m->reply_to : "me", m->reply_text[0] ? m->reply_text : "Attachment");
         gs_rect quote = gs_cut_top(&row, line);
         // (a click on it goes to the message it answers, reading further back when that is not held)
         bool to = m->reply_id && gs_ui_hovered(ui, quote);
@@ -2180,16 +2217,6 @@ body:
     return gs_ui_clicked(ui, *anchor) ? ROW_MENU : ROW_NOTHING;
 }
 
-// Whether the open conversation is on an account of this protocol. Only Signal has reactions, edits,
-// deletions, files and timers here; Nostr has text and replies, and IRC plain lines of text.
-static bool open_on(const app *a, const char *protocol) {
-    for (int i = 0; i < a->nconversations; i++)
-        if (a->conversations[i].id == a->open)
-            for (int k = 0; k < a->naccounts; k++)
-                if (a->accounts[k].id == a->conversations[i].account) return !strcmp(a->accounts[k].protocol, protocol);
-    return false;
-}
-
 // The menu of the message the user asked about, drawn over the list beside the message's "...":
 // six reactions in a row, then a line each to take the account's reaction back, reply, and for the
 // account's own messages edit or delete for everyone. It opens below the "..." or, where the list
@@ -2205,8 +2232,8 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     int nlines = 0, take_back = -1, reply = -1, copy = -1, edit = -1, delete = -1, resend = -1, reveal = -1, change_again = -1, change_drop = -1;
     // A message that no one has received can only be sent again or thrown away.
     bool unsent = m->outgoing && m->status < GSC_SENT;
-    // (beside Signal a message is only copied, sent again, or on Nostr replied to: no reactions row either)
-    bool signal = open_on(a, "signal"), plain = unsent || !signal;
+    // (on Nostr a message is not edited or deleted, and on IRC not reacted or replied to either)
+    bool signal = open_on(a, "signal"), plain = unsent || open_on(a, "irc");
     if (m->reaction[0]) lines[take_back = nlines++] = "Remove my reaction";
     if (!unsent && !open_on(a, "irc")) lines[reply = nlines++] = "Reply";
     if (m->text[0]) lines[copy = nlines++] = "Copy text";
@@ -2215,7 +2242,7 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     if (m->status == GSC_HELD && m->outgoing) lines[resend = nlines++] = "Send anyway";
     if (m->changing == 2) lines[change_again = nlines++] = "Send the change again", lines[change_drop = nlines++] = "Drop the change";
     if (m->outgoing) {
-        if (!plain) lines[edit = nlines++] = "Edit";
+        if (!unsent && signal) lines[edit = nlines++] = "Edit";
         if (unsent || signal) lines[delete = nlines++] = unsent ? "Discard" : "Delete for everyone";
     }
     float cell = plain ? 0 : s->row + 4, width = plain ? 0 : cell * 6 + 8;
@@ -2249,7 +2276,7 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
         if (i == reveal) a->revealed = a->revealed == m->id ? 0 : m->id, a->heights_width = 0;
         if (i == reply) {
             a->replying = m->id, a->editing = 0;
-            one_line(a->answered, sizeof a->answered, "Replying to %s: %s", m->outgoing ? "me" : m->sender[0] ? m->sender : unnamed, m->text);
+            one_line(a->answered, sizeof a->answered, "Replying to %s: %s", m->outgoing ? "me" : m->sender[0] ? m->sender : unnamed, m->text[0] ? m->text : "Attachment");
             gs_ui_focus(ui, "draft");
         }
         if (i == edit) {
@@ -2373,8 +2400,8 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             gs_ui_clip(ui, NULL);
         }
     }
-    // (elsewhere text alone is sent, so files pasted or dropped there are put aside)
-    bool files = open_on(a, "signal");
+    // (on IRC text alone is sent, so files pasted or dropped there are put aside)
+    bool files = open_on(a, "signal") || open_on(a, "nostr");
     if (!files && a->nattach) clear_attached(a);
     float field_w = r.w - 16 - 72 - 8 - (files ? 72 + 8 : 0);
     gs_rect compose = gs_inset(gs_cut_bottom(&r, gs_ui_textarea_height(ui, a->draft, field_w, 6) + 16), 8);
@@ -2690,6 +2717,26 @@ static void group_questions(app *a, gs_ui *ui) {
     if (answer) a->picturing = 0;
 }
 
+// Asks whether an account is to be removed, saying what goes with it.
+static void leave_account(app *a, gs_ui *ui) {
+    const gsc_account *ac = NULL;
+    for (int i = 0; i < a->naccounts; i++)
+        if (a->accounts[i].id == a->leaving) ac = &a->accounts[i];
+    if (!ac) { a->leaving = 0; return; }
+    char question[500];
+    if (strcmp(ac->protocol, "nostr")) snprintf(question, sizeof question, "Remove the IRC account from gink, with the messages kept here?");
+    else snprintf(question, sizeof question, "Remove the Nostr account %.200s from gink, with its secret key and the messages kept here? If you have the key nowhere else, the account is lost: nobody can give it back.", ac->label);
+    int answer = gs_ui_confirm(ui, question, "Remove", "Keep", true);
+    if (answer > 0) {
+        // (its conversation is closed first, so that nothing more is kept for it)
+        for (int i = 0; i < a->nconversations; i++)
+            if (a->conversations[i].id == a->open && a->conversations[i].account == ac->id) stop_typing(a), a->open = a->viewing = 0, a->nmessages = a->nfiles = 0;
+        a->query[0] = 0;
+        gsc_account_remove(a->core, ac->id);
+    }
+    if (answer) a->leaving = 0, wake(NULL);
+}
+
 static void frame(app *a, gs_ui *ui) {
     const gs_ui_style *s = gs_ui_style_of(ui);
     a->frame++;
@@ -2752,6 +2799,17 @@ static void frame(app *a, gs_ui *ui) {
     }
     rest_gifs(a);
     if ((a->renaming || a->picturing) && a->removing < 0 && !a->update_asked) group_questions(a, ui);
+    if (a->started) {
+        // (once the question is gone: as it goes, the keyboard returns to what had it before)
+        read_conversations(a);
+        for (int i = 0; i < a->nconversations; i++)
+            if (a->conversations[i].id == a->started) a->query[0] = 0, open_conversation(a, i, MESSAGES_FIRST), a->to_draft = true;
+        a->started = 0, wake(NULL);
+    }
+    if (a->start.account && !a->update_asked) {
+        a->started = start_draw(&a->start, ui, a->core, a->conversations, a->nconversations, !a->held && !a->pressed);
+    }
+    if (a->leaving && !a->update_asked) leave_account(a, ui);
     // A test build asks once, on its first run, before it looks for any update.
     if (a->update_asked) {
         char question[700];

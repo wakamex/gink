@@ -50,14 +50,16 @@ Some limits belong to Signal's own programs and not to the protocol: another pro
 
 ## Nostr
 
-gink is also a client for private messages on Nostr, with one person and in groups, as [0xchat](https://0xchat.com/) and other programs that follow [NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md) send them. Choose Add account in the status bar and paste the account's secret key, which starts with `nsec1`; it is kept in gink's encrypted database. Whoever holds that key is the account, on every device that has it, and it cannot be changed or taken back.
+gink is also a client for private messages on Nostr, with one person and in groups, as [0xchat](https://0xchat.com/) and other programs that follow [NIP-17](https://github.com/nostr-protocol/nips/blob/master/17.md) send them. Choose Add account in the status bar and paste the account's secret key, which starts with `nsec1`; it is kept in gink's encrypted database. Whoever holds that key is the account, on every device that has it, and it cannot be changed or taken back. Remove, beside the account in the status bar, takes the key and the messages kept with it out of gink again.
 
 - Messages are looked for on the relays, the servers that hold them, that the account publishes for the purpose. What they still hold from before gink was added comes too, counted as read.
 - What is sent from gink shows in the account's other programs, and the other way round. What was read on one is not known to the others, as Nostr has no such notice.
-- A group is the set of people a message goes to. gink shows and answers groups others began; it cannot begin one, or a conversation with someone new, yet.
+- New message in the status bar begins a conversation with the people whose public keys, `npub1...`, are typed there, or who are chosen from those written with before. More than one make a group, which is nothing but the set of people a message goes to.
 - Someone the account has never written to is held as a request until accepted or answered.
-- Text and replies are sent. Files, reactions and profile pictures are not there yet: a file that arrives is only mentioned.
-- gink publishes nothing but messages: the account's profile and its list of relays stay as its other programs have them. A person who publishes no relays for messages cannot be written to, and gink says so.
+- Text, replies, reactions, pictures and files go both ways. A reaction can be taken back, but 0xchat goes on showing it, as it does not follow such notices. Messages are not edited or deleted for others.
+- A file is encrypted under a key of its own, which only the message holds, and left on a public file server that keeps such files for anyone ([Blossom](https://github.com/hzrd149/blossom)), signed with a key used once, so that the server is not told whose it is. The servers are named in `core/src/nostr_files.rs`; how long they keep a file is up to them.
+- A file that arrives, and the picture in a person's profile, is fetched from the server its sender chose, which sees the address it is fetched from. So gink fetches them only in conversations that are accepted, up to 32 MB each; any other waits for a click on Fetch. Profile pictures in the WebP format are not shown.
+- gink publishes nothing but messages, with their reactions and files: the account's profile and its list of relays stay as its other programs have them. A person who publishes no relays for messages cannot be written to, and gink says so.
 - Not every public relay keeps private messages: some refuse them, and some say they took them and do not have them afterwards. `tools/relay-check` tries a list of them, or those it is given, with keys it throws away, and prints what each took and gave back.
 
 ## IRC

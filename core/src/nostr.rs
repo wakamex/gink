@@ -1,7 +1,8 @@
 //! A Nostr account: private messages with one person and in groups, as NIP-17 has them, which other
 //! Nostr programs such as 0xchat show too. The account is its secret key, and signing in is giving
 //! that key, "nsec1..." or 64 hex digits. (Relays given after the key, with spaces between, are asked
-//! in place of LOOKUP and INBOX, for a relay of one's own.)
+//! in place of LOOKUP and INBOX, for a relay of one's own, and http addresses are used in place of
+//! the usual file servers.)
 //!
 //! A message travels as an event nobody signs (the rumor), sealed by its sender and wrapped for each
 //! receiver apart under a key used once, so a relay sees only whom a wrap is for. It is put on the
@@ -10,8 +11,12 @@
 //! of people a message is for: with one person more or fewer it is another group.
 //!
 //! What a relay holds is asked for at each connection, from LOOKBACK before it last gave everything,
-//! since a wrap's time is up to two days earlier than its sending. Nothing is published but messages:
-//! the account's profile and relay lists are left as its other programs have them.
+//! since a wrap's time is up to two days earlier than its sending. Nothing is published but messages,
+//! with their reactions and files: the account's profile and relay lists are left as its other
+//! programs have them.
+//!
+//! Files and people's pictures are fetched from wherever their senders keep them, which tells that
+//! server the user's address: so only in conversations the user has accepted, or when asked.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -27,8 +32,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 
-use crate::db::{NewMessage, Waiting};
+use crate::db::{Db, NewAttachment, NewMessage, Waiting};
+use crate::nostr_files::{self, Missing, Pointer};
 use crate::shared::{now_ms, Command, Event, Shared, State};
+use crate::signal::image_size;
 
 const DIRECT: i64 = 0;
 const GROUP: i64 = 1;
@@ -61,7 +68,18 @@ const COPIES: usize = 3;
 const TRIES: i64 = 8;
 const NAME_MAX: usize = 64;
 const TITLE_MAX: usize = 60;
+const REACTION_MAX: usize = 32;
 const LIVE: &str = "gink-inbox";
+const FILE: u16 = 15;
+/// The largest file fetched as its message arrives, and the largest fetched when the user asks.
+const UNASKED_MAX: i64 = if cfg!(test) { 1 << 20 } else { crate::signal::FETCH_MAX };
+const ASKED_MAX: i64 = 200 << 20;
+/// The largest picture of a person that is kept.
+const PICTURE_MAX: i64 = 4 << 20;
+/// How many files or pictures are fetched at once.
+const FETCHES: usize = 3;
+/// How long after a file could not be fetched it is tried again.
+const FETCH_AGAIN: Duration = Duration::from_secs(60);
 
 /// What the account's key and relays are, from what was typed.
 #[derive(Clone)]
@@ -69,15 +87,19 @@ struct SignIn {
     keys: Keys,
     lookup: Vec<RelayUrl>,
     inbox: Vec<RelayUrl>,
+    /// The servers files are left on.
+    servers: Vec<String>,
 }
 
 fn parse_sign_in(typed: &str) -> Result<SignIn, String> {
     let mut words = typed.split_whitespace();
     // (what is wrong with it is not told by the library's own words, which could repeat the key)
     let keys = words.next().and_then(|key| Keys::parse(key).ok()).ok_or("that is not a Nostr secret key, which starts with nsec1")?;
-    let own = words.map(|url| RelayUrl::parse(url).map_err(|_| format!("{url} is not a relay's address"))).collect::<Result<Vec<_>, _>>()?;
+    let (servers, words): (Vec<&str>, Vec<&str>) = words.partition(|word| word.starts_with("http"));
+    let servers = if servers.is_empty() { nostr_files::SERVERS } else { &servers[..] }.iter().map(|url| url.trim_end_matches('/').to_owned()).collect();
+    let own = words.into_iter().map(|url| RelayUrl::parse(url).map_err(|_| format!("{url} is not a relay's address"))).collect::<Result<Vec<_>, _>>()?;
     let usual = |urls: &[&str]| urls.iter().filter_map(|url| RelayUrl::parse(url).ok()).collect::<Vec<_>>();
-    Ok(if own.is_empty() { SignIn { keys, lookup: usual(LOOKUP), inbox: usual(INBOX) } } else { SignIn { keys, lookup: own.clone(), inbox: own } })
+    Ok(if own.is_empty() { SignIn { keys, lookup: usual(LOOKUP), inbox: usual(INBOX), servers } } else { SignIn { keys, lookup: own.clone(), inbox: own, servers } })
 }
 
 /// The public key of the secret key typed to sign in, or what is wrong with it.
@@ -163,12 +185,21 @@ struct Gathered {
 struct Person {
     relays: Vec<RelayUrl>,
     asked: Instant,
+    /// Where their picture is, "" when their profile names none; None when no profile was found.
+    picture: Option<String>,
 }
 
-/// A message on its way: kept so that a second try is the same message, and goes only where the
+/// What is sent: a waiting message, or a waiting change to one, by its id.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Sending {
+    Message(i64),
+    Change(i64),
+}
+
+/// Something on its way: kept so that a second try is the same message, and goes only where the
 /// first did not reach.
 struct Underway {
-    rumor: UnsignedEvent,
+    rumors: Vec<UnsignedEvent>,
     left: Vec<PublicKey>,
     reached: usize,
 }
@@ -182,13 +213,18 @@ struct Backend {
     inbox: RefCell<Vec<RelayUrl>>,
     client: Client,
     people: RefCell<HashMap<PublicKey, Person>>,
-    underway: RefCell<HashMap<i64, Underway>>,
+    underway: RefCell<HashMap<Sending, Underway>>,
     /// The wraps opened already, which several relays hold and give again.
     opened: RefCell<HashSet<EventId>>,
     /// Told when messages wait to be sent.
     flush: Notify,
     /// Told when someone was met whose name is not known.
     names: Notify,
+    /// Told when files, or people's pictures, may wait to be fetched.
+    files: Notify,
+    pictures: Notify,
+    servers: Vec<String>,
+    web: reqwest::Client,
     /// What went wrong with the sending, for the status bar; "" when nothing did.
     trouble: RefCell<String>,
     /// The account's own relays that were last seen connected, for the log.
@@ -218,6 +254,12 @@ fn short(key: &PublicKey) -> String {
 fn profile_name(content: &str) -> Option<String> {
     let profile: serde_json::Value = serde_json::from_str(content).ok()?;
     ["name", "display_name"].iter().filter_map(|field| profile[field].as_str()).map(|name| clean(name, NAME_MAX)).find(|name| !name.is_empty())
+}
+
+/// Where a published profile says the person's picture is, "" for nowhere.
+fn profile_picture(content: &str) -> String {
+    let profile: serde_json::Value = serde_json::from_str(content).unwrap_or_default();
+    profile["picture"].as_str().unwrap_or_default().trim().to_owned()
 }
 
 /// The relays named by a list of kind 10050 ("relay" tags), or by one of kind 10002 those its owner
@@ -273,21 +315,89 @@ fn tag<'a>(rumor: &'a UnsignedEvent, wanted: &str) -> Option<&'a str> {
     }).last()
 }
 
-/// What a rumor says, as text.
+/// What a rumor says, as text: "" for a file.
 fn words(rumor: &UnsignedEvent) -> Option<String> {
     match rumor.kind {
         Kind::PrivateDirectMessage => Some(rumor.content.clone()).filter(|t| !t.trim().is_empty()),
-        kind if kind.as_u16() == 15 => {
-            let what = match tag(rumor, "file-type").and_then(|t| t.split('/').next()) {
-                Some("image") => "a picture",
-                Some("video") => "a video",
-                Some("audio") => "a recording",
-                _ => "a file",
-            };
-            Some(format!("Sent {what}, which gink cannot show from Nostr yet."))
-        },
+        kind if kind.as_u16() == FILE => Some(String::new()),
         _ => None,
     }
+}
+
+/// The emoji a reaction gives: "+" and "-" are Nostr's own for liking and not. (One that is a
+/// picture somewhere, ":name:" with its address, is shown by its name.)
+fn emoji(content: &str) -> String {
+    match content.trim() {
+        "" | "+" => "\u{1F44D}".into(),
+        "-" => "\u{1F44E}".into(),
+        other => clean(other, REACTION_MAX),
+    }
+}
+
+/// Notes a person, by the short form of their key until their name is known.
+async fn meet(db: &Db, account: i64, person: &PublicKey) -> Result<(), String> {
+    let key = person.to_hex();
+    if db.person_name(account, &key).await.map_err(text)?.is_empty() {
+        db.person(account, &key, &short(person)).await.map_err(text)?;
+    }
+    Ok(())
+}
+
+/// The conversation with these people, made if missing; a group takes the name a newer message
+/// gives it. Returns whether it was made or renamed.
+async fn conversation(db: &Db, account: i64, me: &PublicKey, others: &BTreeSet<PublicKey>, subject: String, at_ms: i64) -> Result<(i64, bool), String> {
+    if others.len() < 2 {
+        let title = match others.first() {
+            Some(other) => db.person_name(account, &other.to_hex()).await.map_err(text)?,
+            None => "Note to Self".into(),
+        };
+        return db.conversation(account, &others.first().unwrap_or(me).to_hex(), DIRECT, &title).await.map_err(text);
+    }
+    let key = room_key(me, others);
+    if let Some((id, _)) = db.conversation_by_key(account, &key).await.map_err(text)? {
+        let newer = !subject.is_empty() && at_ms >= db.newest_ms(id).await.map_err(text)?;
+        return db.conversation(account, &key, GROUP, if newer { &subject } else { "" }).await.map_err(text);
+    }
+    let (id, _) = db.conversation(account, &key, GROUP, &subject).await.map_err(text)?;
+    db.set_members(id, &others.iter().chain([me]).map(|p| p.to_hex()).collect::<Vec<_>>()).await.map_err(text)?;
+    if subject.is_empty() {
+        let title = names_of(db, me, id).await?;
+        db.conversation(account, &key, GROUP, &title).await.map_err(text)?;
+    }
+    Ok((id, true))
+}
+
+/// What a group nobody named is called: the names of the others in it.
+async fn names_of(db: &Db, me: &PublicKey, conversation: i64) -> Result<String, String> {
+    let me = me.to_hex();
+    let names: Vec<String> = db.members(conversation).await.map_err(text)?.into_iter().filter(|(key, _)| *key != me).map(|(_, name)| name).collect();
+    Ok(clean(&names.join(", "), TITLE_MAX))
+}
+
+async fn accept(db: &Db, account: i64, conversation: i64, others: &BTreeSet<PublicKey>) -> Result<bool, String> {
+    if let (1, Some(other)) = (others.len(), others.first()) {
+        return db.accept_person(account, &other.to_hex()).await.map_err(text);
+    }
+    db.accept_conversation(conversation).await.map_err(text)
+}
+
+/// The conversation of an account with the people whose keys were typed, with spaces or commas
+/// between, and those whose keys are in `known`: made if missing, and a group named `title` unless
+/// that is "". None when something typed is not a person's key, or nobody is named.
+pub async fn start(db: &Db, account: i64, typed: &str, known: &[String], title: &str) -> Option<i64> {
+    let me = db.accounts().await.ok()?.into_iter().find(|a| a.id == account && a.protocol == "nostr").and_then(|a| parse_sign_in(&a.device_name).ok())?.keys.public_key();
+    let typed = typed.split(|c: char| c.is_whitespace() || c == ',').filter(|word| !word.is_empty());
+    let mut people = typed.chain(known.iter().map(String::as_str)).map(PublicKey::parse).collect::<Result<BTreeSet<_>, _>>().ok()?;
+    if people.is_empty() {
+        return None;
+    }
+    people.remove(&me);
+    for person in &people {
+        meet(db, account, person).await.ok()?;
+    }
+    let (id, _) = conversation(db, account, &me, &people, clean(title, TITLE_MAX), i64::MAX).await.ok()?;
+    accept(db, account, id, &people).await.ok()?;
+    Some(id)
 }
 
 /// What a relay holds for a filter, and whether it said that this was all of it.
@@ -342,6 +452,8 @@ async fn stored_whole(relay: &Relay, filter: Filter) -> (Vec<Signed>, Result<(),
 
 impl Backend {
     fn new(shared: Arc<Shared>, account: i64, sign_in: SignIn) -> Self {
+        // (an account that uses relays inside a private network may be sent there for files as well)
+        let private = sign_in.lookup.iter().any(RelayUrl::is_local_addr);
         let client = ClientBuilder::new().authenticator(SignerAuthenticator::new(sign_in.keys.clone())).build();
         Self {
             shared,
@@ -355,6 +467,10 @@ impl Backend {
             opened: RefCell::default(),
             flush: Notify::new(),
             names: Notify::new(),
+            files: Notify::new(),
+            pictures: Notify::new(),
+            servers: sign_in.servers,
+            web: nostr_files::client(private),
             trouble: RefCell::default(),
             up: RefCell::default(),
             read_until_ms: Cell::new(0),
@@ -369,7 +485,7 @@ impl Backend {
         let (shared, account, me) = (self.shared.clone(), self.account, self.me());
         shared.update(account, |s| (s.state, s.error) = (State::Connecting, String::new()));
         shared.db.set_self_key(account, &me.to_hex()).await.map_err(text)?;
-        self.meet(&me).await?;
+        meet(&shared.db, account, &me).await?;
         self.show_label().await?;
         // What the relays say waits for the loop below in a queue of its own, as the library drops
         // what is not taken from it in time.
@@ -408,6 +524,8 @@ impl Backend {
         }
         tokio::task::spawn_local(self.clone().keep_names(tell.clone()));
         tokio::task::spawn_local(self.clone().keep_sending());
+        tokio::task::spawn_local(self.clone().keep_files());
+        tokio::task::spawn_local(self.clone().keep_pictures());
         // Messages are shown in the order they came to be kept here, so what the relays hold is put
         // in order once all of them have given it.
         let mut gathering = Some(Gathered { waited: inbox.iter().cloned().collect(), ..Default::default() });
@@ -471,6 +589,12 @@ impl Backend {
                     None => return Ok(End::Closed),
                     Some(Command::Flush) => self.flush.notify_one(),
                     Some(Command::MarkRead { conversation }) => self.mark_read(conversation).await,
+                    Some(Command::Fetch) => self.files.notify_one(),
+                    // (one just started too, with people whose names and relays are not known yet)
+                    Some(Command::Accept { .. }) => {
+                        self.names.notify_one();
+                        self.show_files();
+                    },
                     // (what Signal has and this has not: timers, changing groups, sessions, typing)
                     Some(_) => {},
                 },
@@ -592,11 +716,55 @@ impl Backend {
                 _ => {},
             }
         }
-        rumors.sort_by_key(|rumor| rumor.created_at);
+        // (what is done to messages after the messages, of which it may be one)
+        let done_to = |rumor: &UnsignedEvent| matches!(rumor.kind, Kind::Reaction | Kind::EventDeletion);
+        rumors.sort_by_key(|rumor| (done_to(rumor), rumor.created_at));
         for rumor in rumors {
-            self.store(&rumor).await?;
+            if done_to(&rumor) { self.store_reaction(&rumor).await? } else { self.store(&rumor).await? }
         }
         Ok(())
+    }
+
+    /// Keeps a reaction, or takes back those a deletion names.
+    async fn store_reaction(&self, rumor: &UnsignedEvent) -> Result<(), String> {
+        let (db, account) = (&self.shared.db, self.account);
+        let Some(id) = rumor.id.map(|id| id.to_hex()) else { return Ok(()) };
+        let from = if rumor.pubkey == self.me() { String::new() } else { rumor.pubkey.to_hex() };
+        let mut touched = vec![];
+        if rumor.kind == Kind::Reaction {
+            let Some(target) = tag(rumor, "e") else { return Ok(()) };
+            let Some(target) = db.message_by_remote_id(account, target).await.map_err(text)? else { return Ok(()) };
+            // (only someone the message is known to be for has a say about it)
+            let Some((_, key, kind)) = db.conversation_key(target.conversation).await.map_err(text)? else { return Ok(()) };
+            if !from.is_empty() && !self.others_in(target.conversation, &key, kind).await?.contains(&rumor.pubkey) {
+                return Ok(());
+            }
+            db.add_reaction_event(target.id, &id, &from, &emoji(&rumor.content), rumor.created_at.as_secs() as i64 * 1000).await.map_err(text)?;
+            touched.push(target.id);
+        } else {
+            for tag in rumor.tags.iter() {
+                if let [name, reaction, ..] = tag.as_slice() && name == "e" {
+                    touched.extend(db.take_reaction_back(account, reaction, &from).await.map_err(text)?);
+                }
+            }
+        }
+        for message in touched {
+            if let Some(target) = db.message(message).await.map_err(text)? {
+                self.shared.push(Event::MessageChanged { account, conversation: target.conversation, message });
+            }
+        }
+        Ok(())
+    }
+
+    /// Everybody in a conversation but the account.
+    async fn others_in(&self, conversation: i64, key: &str, kind: i64) -> Result<BTreeSet<PublicKey>, String> {
+        let mut others: BTreeSet<PublicKey> = if kind == GROUP {
+            self.shared.db.members(conversation).await.map_err(text)?.iter().filter_map(|(key, _)| PublicKey::from_hex(key).ok()).collect()
+        } else {
+            PublicKey::from_hex(key).into_iter().collect()
+        };
+        others.remove(&self.me());
+        Ok(others)
     }
 
     async fn store(&self, rumor: &UnsignedEvent) -> Result<(), String> {
@@ -613,9 +781,9 @@ impl Backend {
             return Ok(());
         }
         for person in others.iter().chain([&rumor.pubkey]) {
-            self.meet(person).await?;
+            meet(db, account, person).await?;
         }
-        let (conversation, made) = self.conversation(&others, tag(rumor, "subject").map(|s| clean(s, TITLE_MAX)).unwrap_or_default(), sent_ms).await?;
+        let (conversation, made) = conversation(db, account, &me, &others, tag(rumor, "subject").map(|s| clean(s, TITLE_MAX)).unwrap_or_default(), sent_ms).await?;
         let (outgoing, from) = (rumor.pubkey == me, rumor.pubkey.to_hex());
         let changed = if outgoing {
             self.accept(conversation, &others).await?
@@ -638,6 +806,9 @@ impl Backend {
             let message = NewMessage { conversation, outgoing, sender, sent_ms: at, received_ms: now, text: &words, kind: 0, quote, expire_s: 0, expire_start_ms: read };
             let Some(message) = db.add_message(&message).await.map_err(text)? else { continue };
             db.set_remote_id(message, &id).await.map_err(text)?;
+            if rumor.kind.as_u16() == FILE {
+                self.store_file(message, rumor).await?;
+            }
             if let Some(at) = expires_ms {
                 db.set_expires(message, at).await.map_err(text)?;
             }
@@ -651,60 +822,50 @@ impl Backend {
         Ok(())
     }
 
-    /// The conversation with these people, made if missing; a group takes the name a newer message
-    /// gives it. Returns whether it was made or renamed.
-    async fn conversation(&self, others: &BTreeSet<PublicKey>, subject: String, at_ms: i64) -> Result<(i64, bool), String> {
-        let (db, account, me) = (&self.shared.db, self.account, self.me());
-        if others.len() < 2 {
-            let title = match others.first() {
-                Some(other) => db.person_name(account, &other.to_hex()).await.map_err(text)?,
-                None => "Note to Self".into(),
-            };
-            return db.conversation(account, &others.first().unwrap_or(&me).to_hex(), DIRECT, &title).await.map_err(text);
-        }
-        let key = room_key(&me, others);
-        if let Some((id, _)) = db.conversation_by_key(account, &key).await.map_err(text)? {
-            let newer = !subject.is_empty() && at_ms >= db.newest_ms(id).await.map_err(text)?;
-            return db.conversation(account, &key, GROUP, if newer { &subject } else { "" }).await.map_err(text);
-        }
-        let (id, _) = db.conversation(account, &key, GROUP, &subject).await.map_err(text)?;
-        db.set_members(id, &others.iter().chain([&me]).map(|p| p.to_hex()).collect::<Vec<_>>()).await.map_err(text)?;
-        if subject.is_empty() {
-            let title = self.names_of(id).await?;
-            db.conversation(account, &key, GROUP, &title).await.map_err(text)?;
-        }
-        Ok((id, true))
-    }
-
-    /// What a group nobody named is called: the names of the others in it.
-    async fn names_of(&self, conversation: i64) -> Result<String, String> {
-        let me = self.me().to_hex();
-        let members = self.shared.db.members(conversation).await.map_err(text)?;
-        let names: Vec<String> = members.into_iter().filter(|(key, _)| *key != me).map(|(_, name)| name).collect();
-        Ok(clean(&names.join(", "), TITLE_MAX))
+    /// Notes the file a message is, to be fetched.
+    async fn store_file(&self, message: i64, rumor: &UnsignedEvent) -> Result<(), String> {
+        let said = |name: &str| tag(rumor, name).unwrap_or_default();
+        let pointer = Pointer { url: rumor.content.trim().to_owned(), key: said("decryption-key").to_owned(), nonce: said("decryption-nonce").to_owned(), kept: String::new(), whole: String::new() };
+        let side = |n: Option<&str>| n.and_then(|n| n.parse::<i64>().ok()).filter(|n| (1..100_000).contains(n)).unwrap_or(0);
+        let mut sides = said("dim").split('x');
+        let (width, height) = (side(sides.next()), side(sides.next()));
+        let (content_type, name) = (clean(&said("file-type").to_ascii_lowercase(), 100), clean(&said("name").replace(['/', '\\'], "_"), 150));
+        let new = NewAttachment {
+            message,
+            content_type: if content_type.is_empty() { "application/octet-stream" } else { &content_type },
+            file_name: &name,
+            size: said("size").parse::<i64>().unwrap_or(0).max(0),
+            width,
+            height,
+            voice: false,
+            looped: false,
+            pointer: Some(&pointer.to_bytes()),
+            bytes: None,
+        };
+        self.shared.db.add_attachment(&new).await.map_err(text)?;
+        self.files.notify_one();
+        Ok(())
     }
 
     /// The account's owner has written in a conversation, so it is no request.
     async fn accept(&self, conversation: i64, others: &BTreeSet<PublicKey>) -> Result<bool, String> {
-        if let (1, Some(other)) = (others.len(), others.first()) {
-            return self.shared.db.accept_person(self.account, &other.to_hex()).await.map_err(text);
+        let changed = accept(&self.shared.db, self.account, conversation, others).await?;
+        if changed {
+            self.show_files();
         }
-        self.shared.db.accept_conversation(conversation).await.map_err(text)
+        Ok(changed)
+    }
+
+    /// Has the files and pictures fetched that waited for a conversation to be accepted.
+    fn show_files(&self) {
+        self.files.notify_one();
+        self.pictures.notify_one();
     }
 
     async fn mark_read(&self, conversation: i64) {
         if self.shared.db.mark_read(conversation, now_ms()).await.is_ok_and(|read| !read.is_empty()) {
             self.shared.push(Event::Listed { account: self.account, conversation });
         }
-    }
-
-    /// Notes a person, by the short form of their key until their name is known.
-    async fn meet(&self, person: &PublicKey) -> Result<(), String> {
-        let key = person.to_hex();
-        if self.shared.db.person_name(self.account, &key).await.map_err(text)?.is_empty() {
-            self.shared.db.person(self.account, &key, &short(person)).await.map_err(text)?;
-        }
-        Ok(())
     }
 
     async fn show_label(&self) -> Result<(), String> {
@@ -754,22 +915,26 @@ impl Backend {
             let list = |kind| newest.get(&(person, kind)).map(|list| listed(list, private)).filter(|relays| !relays.is_empty());
             // (what a relay does not tell now does not undo what was told before)
             let relays = list(Kind::InboxRelays).or_else(|| list(Kind::RelayList)).unwrap_or_else(|| self.relays_of(&person));
-            self.people.borrow_mut().insert(person, Person { relays, asked: Instant::now() });
-            if let Some(name) = newest.get(&(person, Kind::Metadata)).and_then(|profile| profile_name(&profile.content)) {
+            let profile = newest.get(&(person, Kind::Metadata));
+            let picture = profile.map(|p| profile_picture(&p.content)).or_else(|| self.people.borrow().get(&person)?.picture.clone());
+            self.people.borrow_mut().insert(person, Person { relays, asked: Instant::now(), picture });
+            if let Some(name) = profile.and_then(|profile| profile_name(&profile.content)) {
                 names.push((person.to_hex(), name));
             }
         }
+        self.pictures.notify_one();
         self.rename(names).await
     }
 
     /// Takes the names people give themselves now, and has their conversations called by them.
     async fn rename(&self, names: Vec<(String, String)>) -> Result<(), String> {
-        let (db, account, me) = (&self.shared.db, self.account, self.me().to_hex());
+        let (db, account, own) = (&self.shared.db, self.account, self.me());
+        let me = own.to_hex();
         // (the groups called by their members' names, which change with them)
         let mut unnamed = vec![];
         for (id, key) in db.conversation_keys(account, GROUP).await.map_err(text)? {
             let title = db.conversation_by_key(account, &key).await.map_err(text)?.map(|(_, title)| title);
-            if title == Some(self.names_of(id).await?) {
+            if title == Some(names_of(db, &own, id).await?) {
                 unnamed.push((id, key));
             }
         }
@@ -782,7 +947,7 @@ impl Backend {
         }
         if changed {
             for (id, key) in unnamed {
-                db.rename_conversation(account, &key, &self.names_of(id).await?).await.map_err(text)?;
+                db.rename_conversation(account, &key, &names_of(db, &own, id).await?).await.map_err(text)?;
                 self.shared.push(Event::ConversationChanged { account, conversation: id });
             }
             for (id, _) in db.conversation_keys(account, DIRECT).await.map_err(text)? {
@@ -843,62 +1008,138 @@ impl Backend {
     }
 
     async fn send_waiting(&self) -> Result<(), String> {
+        let (db, account) = (&self.shared.db, self.account);
         let mut trouble = Ok(());
-        for waiting in self.shared.db.waiting(self.account).await.map_err(text)? {
+        let nowhere = |what: &str, missed: Vec<String>| Err(format!("{what} did not go to {}: no relays are published for messages to them", missed.join(", ")));
+        for waiting in db.waiting(account).await.map_err(text)? {
             let (message, conversation) = (waiting.id, waiting.conversation);
-            match self.send(waiting).await {
+            match self.send_message(&waiting).await {
                 Ok(missed) => {
-                    self.shared.db.mark_sent(message, 0, now_ms()).await.map_err(text)?;
+                    db.mark_sent(message, 0, now_ms()).await.map_err(text)?;
                     if !missed.is_empty() {
-                        trouble = Err(format!("a message did not go to {}: no relays are published for messages to them", missed.join(", ")));
+                        trouble = nowhere("a message", missed);
                     }
                 },
                 Err(Failed::Offline(error)) => trouble = Err(error),
                 Err(Failed::Now(error)) => {
                     crate::log::line(&format!("nostr: a message was not sent: {error}"));
-                    self.shared.db.send_failed(message, TRIES).await.map_err(text)?;
+                    db.send_failed(message, TRIES).await.map_err(text)?;
                     trouble = Err(error);
                 },
                 Err(Failed::ForGood(error)) => {
-                    self.shared.db.send_failed(message, 1).await.map_err(text)?;
+                    db.send_failed(message, 1).await.map_err(text)?;
                     trouble = Err(error);
                 },
             }
-            self.shared.push(Event::MessageChanged { account: self.account, conversation, message });
+            self.shared.push(Event::MessageChanged { account, conversation, message });
+        }
+        for (id, message, what, value) in db.changes(account).await.map_err(text)? {
+            // (reactions are the one change the window offers here)
+            let sent = if what == 0 { self.send_reaction(id, message, &value).await } else { Ok(vec![]) };
+            let done = match sent {
+                Ok(_) => Some((true, 1)),
+                Err(Failed::Offline(error)) => {
+                    trouble = Err(error);
+                    None
+                },
+                Err(Failed::Now(error)) => {
+                    trouble = Err(error);
+                    Some((false, TRIES))
+                },
+                Err(Failed::ForGood(error)) => {
+                    trouble = Err(error);
+                    Some((false, 1))
+                },
+            };
+            if let Some((sent, tries)) = done {
+                db.change_done(id, sent, tries).await.map_err(text)?;
+            }
+            if let Some(target) = db.message(message).await.map_err(text)? {
+                self.shared.push(Event::MessageChanged { account, conversation: target.conversation, message });
+            }
         }
         trouble
     }
 
-    /// Sends one message to everybody it is for that it has not reached yet, and a copy to the
-    /// account's own relays. Returns the names of those in a group who publish no relays to send it to.
-    async fn send(&self, waiting: Waiting) -> Result<Vec<String>, Failed> {
-        let later = |error: String| Failed::Now(error);
-        let db = &self.shared.db;
-        if !self.underway.borrow().contains_key(&waiting.id) {
-            let begun = self.begin(&waiting).await.map_err(later)?;
-            self.underway.borrow_mut().insert(waiting.id, begun);
+    async fn send_message(&self, waiting: &Waiting) -> Result<Vec<String>, Failed> {
+        let sending = Sending::Message(waiting.id);
+        if !self.underway.borrow().contains_key(&sending) {
+            self.leave_file(waiting.id).await?;
+            let begun = self.begin(waiting).await.map_err(Failed::Now)?;
+            self.underway.borrow_mut().insert(sending, begun);
         }
-        let (rumor, left) = self.underway.borrow().get(&waiting.id).map(|u| (u.rumor.clone(), u.left.clone())).expect("it was put there");
+        self.send(sending).await
+    }
+
+    /// Gives a message the emoji `value` in place of what the account gave it before, or with ""
+    /// takes that back; it shows once sent.
+    async fn send_reaction(&self, change: i64, message: i64, value: &str) -> Result<Vec<String>, Failed> {
+        let (db, sending, now) = (&self.shared.db, Sending::Change(change), |error: sqlx::Error| Failed::Now(text(error)));
+        if !self.underway.borrow().contains_key(&sending) {
+            let Some(target) = db.message(message).await.map_err(now)? else { return Ok(vec![]) };
+            let Some(id) = db.remote_id(message).await.map_err(now)? else { return Ok(vec![]) };
+            let Some((_, key, kind)) = db.conversation_key(target.conversation).await.map_err(now)? else { return Ok(vec![]) };
+            let (me, author) = (self.me(), PublicKey::from_hex(&target.sender).unwrap_or(self.me()));
+            let held = db.own_reaction_events(message).await.map_err(now)?;
+            let rumor = |kind: Kind, content: &str, tags: Vec<Vec<&str>>| {
+                let tags = tags.into_iter().filter_map(|tag| Tag::parse(tag).ok());
+                let mut rumor = EventBuilder::new(kind, content).tags(tags).finalize_unsigned(me);
+                rumor.ensure_id();
+                rumor
+            };
+            let mut rumors = vec![];
+            if !held.is_empty() {
+                rumors.push(rumor(Kind::EventDeletion, "", held.iter().map(|id| vec!["e", id]).chain([vec!["k", "7"]]).collect()));
+            }
+            if !value.is_empty() {
+                let of = if db.attachments(message).await.map_err(now)?.is_empty() { "14" } else { "15" };
+                rumors.push(rumor(Kind::Reaction, value, vec![vec!["e", &id], vec!["p", &author.to_hex()], vec!["k", of]]));
+            }
+            let others = self.others_in(target.conversation, &key, kind).await.map_err(Failed::Now)?;
+            let reached = usize::from(others.is_empty());
+            self.underway.borrow_mut().insert(sending, Underway { rumors, left: others.into_iter().chain([me]).collect(), reached });
+        }
+        let rumors = self.underway.borrow().get(&sending).map(|u| u.rumors.clone()).unwrap_or_default();
+        let missed = self.send(sending).await?;
+        for rumor in rumors {
+            self.store_reaction(&rumor).await.map_err(Failed::Now)?;
+        }
+        Ok(missed)
+    }
+
+    /// Sends what is underway to everybody it is for that it has not reached yet, and a copy to the
+    /// account's own relays. Returns the names of those in a group who publish no relays to send it to.
+    async fn send(&self, sending: Sending) -> Result<Vec<String>, Failed> {
+        let db = &self.shared.db;
+        let (rumors, left) = self.underway.borrow().get(&sending).map(|u| (u.rumors.clone(), u.left.clone())).unwrap_or_default();
         let unknown: Vec<PublicKey> = left.iter().filter(|person| self.relays_of(person).is_empty() && **person != self.me()).copied().collect();
         if !unknown.is_empty() {
             self.look_up(unknown).await.map_err(Failed::Offline)?;
         }
         let copies = left.iter().map(|person| {
-            let rumor = rumor.clone();
-            async move { (*person, self.send_copy(person, rumor).await) }
+            let rumors = &rumors;
+            async move {
+                let mut taken = Ok(true);
+                for rumor in rumors {
+                    if taken == Ok(true) {
+                        taken = self.send_copy(person, rumor.clone()).await;
+                    }
+                }
+                (*person, taken)
+            }
         });
         let results: Vec<(PublicKey, Result<bool, String>)> = futures::stream::iter(copies).buffer_unordered(COPIES).collect().await;
         let (mut nowhere, mut failed) = (vec![], None);
         for (person, result) in results {
             match result {
                 Ok(true) => {
-                    if let Some(u) = self.underway.borrow_mut().get_mut(&waiting.id) {
+                    if let Some(u) = self.underway.borrow_mut().get_mut(&sending) {
                         u.left.retain(|p| *p != person);
                         u.reached += usize::from(person != self.me());
                     }
                 },
                 result => {
-                    let name = db.person_name(self.account, &person.to_hex()).await.map_err(|e| later(text(e)))?;
+                    let name = db.person_name(self.account, &person.to_hex()).await.map_err(|e| Failed::Now(text(e)))?;
                     match result {
                         Err(error) => failed = Some(if person == self.me() { format!("the account's own relays did not take its copy: {error}") } else { format!("{name} was not reached: {error}") }),
                         _ => nowhere.push(name),
@@ -911,43 +1152,72 @@ impl Backend {
             let any = self.client.relays().all().await.values().any(|relay| relay.status() == RelayStatus::Connected);
             return Err(if any { Failed::Now(error) } else { Failed::Offline("no Nostr relay can be reached".into()) });
         }
-        let reached = self.underway.borrow_mut().remove(&waiting.id).map_or(0, |u| u.reached);
+        let reached = self.underway.borrow_mut().remove(&sending).map_or(0, |u| u.reached);
         if reached == 0 && !nowhere.is_empty() {
             return Err(Failed::ForGood(format!("{} cannot be written to: no relays are published for messages to them", nowhere.join(", "))));
         }
         Ok(nowhere)
     }
 
+    /// Leaves a waiting message's file, if it has one, on a file server, encrypted. That is done
+    /// once, and noted, so that a message tried again is the same one.
+    async fn leave_file(&self, message: i64) -> Result<(), Failed> {
+        let (db, now) = (&self.shared.db, |error: sqlx::Error| Failed::Now(text(error)));
+        if db.left_at(message).await.map_err(now)?.is_some() {
+            return Ok(());
+        }
+        let Some((.., bytes)) = db.files(message).await.map_err(now)?.into_iter().next() else { return Ok(()) };
+        let (kept, mut pointer) = nostr_files::encrypt(&bytes).map_err(Failed::Now)?;
+        pointer.url = nostr_files::leave(&self.web, &self.servers, &kept).await.map_err(|(said, offline)| {
+            let error = format!("no file server took the file: {said}");
+            if offline { Failed::Offline(error) } else { Failed::Now(error) }
+        })?;
+        db.set_left_at(message, &pointer.to_bytes()).await.map_err(now)
+    }
+
     /// Makes a waiting message's rumor, which is the same one again if the program ended before it was sent.
     async fn begin(&self, waiting: &Waiting) -> Result<Underway, String> {
         let (db, me) = (&self.shared.db, self.me());
-        if !db.files(waiting.id).await.map_err(text)?.is_empty() {
-            return Err("files cannot be sent on Nostr yet".into());
-        }
-        let mut others: BTreeSet<PublicKey> = if waiting.kind == GROUP {
-            db.members(waiting.conversation).await.map_err(text)?.iter().filter_map(|(key, _)| PublicKey::from_hex(key).ok()).collect()
-        } else {
-            PublicKey::from_hex(&waiting.key).into_iter().collect()
-        };
-        others.remove(&me);
+        let others = self.others_in(waiting.conversation, &waiting.key, waiting.kind).await?;
         let mut tags: Vec<Tag> = others.iter().map(|person| Tag::public_key(*person)).collect();
         if others.len() != 1 {
             // (0xchat knows a group by these tags alone, so the account is in them)
             tags.push(Tag::public_key(me));
         }
+        let mut add = |name: &str, value: &str| Tag::parse([name, value]).map(|tag| tags.push(tag)).map_err(text);
         if waiting.quote_sender.is_some()
             && let Some(answered) = db.message_at(self.account, waiting.quote_sender.as_deref().unwrap_or(""), waiting.quote_ms).await.map_err(text)?
             && let Some(id) = db.remote_id(answered.id).await.map_err(text)?
         {
-            tags.push(Tag::parse(["e", &id, ""]).map_err(text)?);
+            add("e", &id)?;
         }
         if waiting.kind == GROUP {
             let title = db.conversation_by_key(self.account, &waiting.key).await.map_err(text)?.map(|(_, title)| title).unwrap_or_default();
-            if !title.is_empty() && title != self.names_of(waiting.conversation).await? {
-                tags.push(Tag::parse(["subject", &title]).map_err(text)?);
+            if !title.is_empty() && title != names_of(db, &me, waiting.conversation).await? {
+                add("subject", &title)?;
             }
         }
-        let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, waiting.text.as_str()).tags(tags).custom_created_at(Timestamp::from(waiting.sent_ms as u64 / 1000)).finalize_unsigned(me);
+        // A message is a text or a file (gsc_send keeps them apart).
+        let left = db.left_at(waiting.id).await.map_err(text)?.and_then(|bytes| Pointer::from_bytes(&bytes));
+        let (kind, content) = match (left, db.attachments(waiting.id).await.map_err(text)?.first()) {
+            (Some(left), Some(file)) => {
+                add("file-type", &file.content_type)?;
+                add("encryption-algorithm", "aes-gcm")?;
+                add("decryption-key", &left.key)?;
+                add("decryption-nonce", &left.nonce)?;
+                add("x", &left.kept)?;
+                add("ox", &left.whole)?;
+                add("size", &file.size.to_string())?;
+                if file.width > 0 && file.height > 0 {
+                    add("dim", &format!("{}x{}", file.width, file.height))?;
+                }
+                // (not one of NIP-17's: a document would come without its name)
+                add("name", &file.file_name)?;
+                (Kind::from(FILE), left.url)
+            },
+            _ => (Kind::PrivateDirectMessage, waiting.text.clone()),
+        };
+        let mut rumor = EventBuilder::new(kind, content).tags(tags).custom_created_at(Timestamp::from(waiting.sent_ms as u64 / 1000)).finalize_unsigned(me);
         rumor.ensure_id();
         // (noted before it is sent, so that the copy that comes back is known)
         if let Some(id) = rumor.id {
@@ -956,7 +1226,88 @@ impl Backend {
         if self.accept(waiting.conversation, &others).await? {
             self.shared.push(Event::Conversations);
         }
-        Ok(Underway { rumor, left: others.into_iter().chain([me]).collect(), reached: usize::from(waiting.key == me.to_hex()) })
+        Ok(Underway { rumors: vec![rumor], left: others.into_iter().chain([me]).collect(), reached: usize::from(waiting.key == me.to_hex()) })
+    }
+
+    /// Fetches the files that wait, now and whenever told, and again a while after a failure.
+    async fn keep_files(self: Rc<Self>) {
+        loop {
+            let waiting = self.shared.db.pending_attachments(self.account, UNASKED_MAX, false).await.unwrap_or_default();
+            let fetched: Vec<bool> = futures::stream::iter(waiting).map(|(id, conversation, message, pointer)| self.fetch_file(id, conversation, message, pointer)).buffer_unordered(FETCHES).collect().await;
+            let again = if fetched.contains(&false) { FETCH_AGAIN } else { STALE };
+            tokio::select! {
+                _ = self.files.notified() => {},
+                _ = tokio::time::sleep(again) => {},
+            }
+        }
+    }
+
+    /// Fetches and opens one file. Returns false when it may come if tried again.
+    async fn fetch_file(&self, id: i64, conversation: i64, message: i64, pointer: Vec<u8>) -> bool {
+        let (db, account) = (&self.shared.db, self.account);
+        let said = db.attachments(message).await.unwrap_or_default().into_iter().find(|a| a.id == id).map_or(0, |a| a.size);
+        // (one over UNASKED_MAX is here only because the user asked for it)
+        let max = if said > UNASKED_MAX { ASKED_MAX } else { UNASKED_MAX };
+        let fetched = match Pointer::from_bytes(&pointer) {
+            Some(pointer) => nostr_files::fetch(&self.web, &pointer.url, max).await.and_then(|bytes| nostr_files::decrypt(&pointer, bytes).ok_or(Missing::Refused("it does not open with the key that came with it".into()))),
+            None => Err(Missing::Refused("nothing says where it is".into())),
+        };
+        let (kept, whole) = match fetched {
+            Ok(bytes) => {
+                // (0xchat calls every picture a PNG)
+                if let Some(kind) = nostr_files::picture_type(&bytes) {
+                    let _ = db.set_attachment_kind(id, bytes.len() as i64, Some(kind)).await;
+                }
+                (db.set_attachment_bytes(id, &bytes, image_size(&bytes)).await, true)
+            },
+            // (it waits to be asked for, now that its size is known)
+            Err(Missing::Large(size)) if size > said && max < ASKED_MAX => (db.set_attachment_kind(id, size, None).await, true),
+            Err(why) => {
+                crate::log::line(&format!("nostr: a file was not fetched: {}", match why {
+                    Missing::Large(size) => format!("it is over {} MB", size >> 20),
+                    Missing::Refused(why) | Missing::Failed(why) => clean(&why, 200),
+                }));
+                (db.attachment_failed(id).await, false)
+            },
+        };
+        self.shared.push(Event::MessageChanged { account, conversation, message });
+        whole && kept.is_ok()
+    }
+
+    /// Fetches the pictures of the people in accepted conversations whose profiles name another
+    /// than the one held.
+    async fn keep_pictures(self: Rc<Self>) {
+        let (db, account) = (&self.shared.db, self.account);
+        loop {
+            let mut wanted = vec![];
+            for key in db.accepted_people(account).await.unwrap_or_default() {
+                let Some(url) = PublicKey::from_hex(&key).ok().and_then(|person| self.people.borrow().get(&person)?.picture.clone()) else { continue };
+                if db.picture_asked(account, &key).await.ok().flatten().and_then(|held| held.0).unwrap_or_default() != url {
+                    wanted.push((key, url));
+                }
+            }
+            let mut fetches = futures::stream::iter(wanted).map(|(key, url)| async {
+                let picture = if url.is_empty() { Ok(None) } else { nostr_files::fetch(&self.web, &url, PICTURE_MAX).await.map(|bytes| Some(bytes).filter(|b| matches!(nostr_files::picture_type(b), Some(kind) if kind != "image/webp"))) };
+                (key, url, picture)
+            }).buffer_unordered(FETCHES);
+            while let Some((key, url, picture)) = fetches.next().await {
+                // (one that cannot be had is noted as none, until the profile names another; one that
+                // did not come this time is tried again later)
+                let picture = match picture {
+                    Ok(picture) => picture,
+                    Err(Missing::Large(_) | Missing::Refused(_)) => None,
+                    Err(Missing::Failed(_)) => continue,
+                };
+                if db.set_avatar(account, &key, picture.as_deref(), &url, now_ms()).await.unwrap_or(false) {
+                    self.shared.push(Event::Conversations);
+                }
+            }
+            drop(fetches);
+            tokio::select! {
+                _ = self.pictures.notified() => {},
+                _ = tokio::time::sleep(STALE) => {},
+            }
+        }
     }
 
     /// Puts a person's copy on their relays. Returns false when they publish none.
@@ -1104,11 +1455,24 @@ mod tests {
             let tags = to.iter().map(|p| Tag::public_key(*p)).chain(more.iter().map(|t| Tag::parse(*t).unwrap()));
             let mut rumor = EventBuilder::new(Kind::PrivateDirectMessage, text).tags(tags).custom_created_at(Timestamp::from(at_s)).finalize_unsigned(self.key());
             rumor.ensure_id();
+            self.wrap(to, &rumor).await;
+            rumor
+        }
+
+        async fn wrap(&self, to: &[PublicKey], rumor: &UnsignedEvent) {
             for person in to {
                 let wrap = GiftWrapBuilder::new(*person, rumor.clone()).finalize(&self.keys).unwrap();
                 assert!(!self.client.send_event(&wrap).await.unwrap().success.is_empty());
             }
-            rumor
+        }
+
+        /// Sends something other than a text: a reaction, a deletion or a file.
+        async fn give(&self, to: &[PublicKey], kind: Kind, content: &str, tags: &[[&str; 2]]) -> String {
+            let tags = tags.iter().map(|t| Tag::parse(*t).unwrap());
+            let mut rumor = EventBuilder::new(kind, content).tags(tags).finalize_unsigned(self.key());
+            rumor.ensure_id();
+            self.wrap(to, &rumor).await;
+            rumor.id.unwrap().to_hex()
         }
 
         /// What was written to this person and has come, oldest first.
@@ -1305,6 +1669,183 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reactions_go_both_ways_and_can_be_taken_back() {
+        let (_relay, url) = relay().await;
+        let dir = folder("react");
+        let (bob, carol) = (Peer::new(&url, "Bob").await, Peer::new(&url, "Carol").await);
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let sign_in = format!("{} {url}", keys.secret_key().to_secret_hex());
+        let account = Account::start(&dir, &sign_in).await;
+        account.online().await;
+        let hello = bob.write(&[me], "hello", Timestamp::now().as_secs(), &[]).await.id.unwrap().to_hex();
+        until("the message", async || account.texts("Bob").await == ["hello"]).await;
+        let conversation = account.titled("Bob").await.unwrap().id;
+        let shown = async |account: &Account| account.shared.db.messages(conversation, i64::MAX, 1).await.unwrap().pop().unwrap();
+        let message = shown(&account).await.id;
+        let react = async |value: &str| {
+            account.shared.db.add_change(message, 0, value).await.unwrap();
+            account.commands.send(Command::Flush).ok().unwrap();
+        };
+        // Someone who is not in the conversation has no say.
+        carol.give(&[me], Kind::Reaction, "x", &[["e", &hello]]).await;
+        bob.give(&[me], Kind::Reaction, "+", &[["e", &hello], ["k", "14"]]).await;
+        until("Bob's like", async || shown(&account).await.reactions == "\u{1F44D}").await;
+        // The account's own replaces its earlier one, which is taken back at Bob's.
+        react("\u{1F602}").await;
+        until("the laugh", async || shown(&account).await.reaction == "\u{1F602}").await;
+        react("\u{1F622}").await;
+        until("the tear", async || shown(&account).await.reaction == "\u{1F622}").await;
+        let got = bob.got().await;
+        let given: Vec<_> = got.iter().filter(|r| r.kind == Kind::Reaction).collect();
+        assert_eq!(given.iter().map(|r| r.content.as_str()).collect::<BTreeSet<_>>(), ["\u{1F602}", "\u{1F622}"].into());
+        assert_eq!((tag(given[0], "e"), tag(given[0], "p"), tag(given[0], "k")), (Some(hello.as_str()), Some(bob.key().to_hex().as_str()), Some("14")));
+        let back = got.iter().find(|r| r.kind == Kind::EventDeletion).unwrap();
+        assert_eq!(tag(back, "e"), given.iter().find(|r| r.content == "\u{1F602}").unwrap().id.map(|id| id.to_hex()).as_deref());
+        react("").await;
+        until("it taken back", async || shown(&account).await.reaction.is_empty()).await;
+        // Bob changes his mind too; and what the relay gives again at the next start brings nothing back.
+        let second = bob.give(&[me], Kind::Reaction, "\u{2764}", &[["e", &hello]]).await;
+        until("Bob's heart", async || shown(&account).await.reactions == "\u{2764}").await;
+        // (one of Bob's cannot be taken back by Carol)
+        carol.give(&[me], Kind::EventDeletion, "", &[["e", &second]]).await;
+        bob.give(&[me], Kind::EventDeletion, "", &[["e", &second]]).await;
+        until("the heart gone", async || shown(&account).await.reactions == "\u{1F44D}").await;
+        assert!(account.shared.db.changes(account.id).await.unwrap().is_empty());
+        drop(account);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let account = Account::start(&dir, &sign_in).await;
+        account.online().await;
+        let message = shown(&account).await;
+        assert_eq!((message.reactions.as_str(), message.reaction.as_str()), ("\u{1F44D}", ""));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn png(size: usize) -> Vec<u8> {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x08\0\0\0\x04".to_vec();
+        png.resize(size, 5);
+        png
+    }
+
+    #[tokio::test]
+    async fn files_and_pictures_go_both_ways_and_a_strangers_waits() {
+        let ((_relay, url), (files, held)) = (relay().await, nostr_files::tests::server().await);
+        let dir = folder("files");
+        let bob = Peer::new(&url, "Bob").await;
+        let web = nostr_files::client(true);
+        let leave = async |bytes: &[u8]| {
+            let (kept, mut pointer) = nostr_files::encrypt(bytes).unwrap();
+            pointer.url = nostr_files::leave(&web, std::slice::from_ref(&files), &kept).await.unwrap();
+            pointer
+        };
+        let face = nostr_files::leave(&web, std::slice::from_ref(&files), &png(700)).await.unwrap();
+        bob.publish(EventBuilder::new(Kind::Metadata, format!("{{\"name\":\"Bob\",\"picture\":\"{face}\"}}")).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 5))).await;
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let account = Account::start(&dir, &format!("{} {url} {files}/", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        // Bob sends a picture as 0xchat does. Until he is accepted, nothing is asked of a server he names.
+        let sent = leave(&png(50_000)).await;
+        bob.give(&[me], Kind::from(FILE), &sent.url, &[["p", &me.to_hex()], ["file-type", "image/png"], ["encryption-algorithm", "aes-gcm"], ["decryption-key", &sent.key], ["decryption-nonce", &sent.nonce]]).await;
+        until("the message", async || account.titled("Bob").await.is_some_and(|c| c.last_text == "Attachment")).await;
+        let conversation = account.titled("Bob").await.unwrap();
+        assert!(conversation.request);
+        let db = &account.shared.db;
+        let message = db.messages(conversation.id, i64::MAX, 1).await.unwrap()[0].id;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let attachment = db.attachments(message).await.unwrap().remove(0);
+        assert_eq!((attachment.state, db.avatar(conversation.id).await.unwrap()), (0, None));
+        // (accepted as gsc_accept does it)
+        db.accept_person(account.id, &bob.key().to_hex()).await.unwrap();
+        account.commands.send(Command::Accept { conversation: conversation.id }).ok().unwrap();
+        until("the picture", async || db.attachments(message).await.unwrap()[0].state == 1).await;
+        assert_eq!(db.attachment_bytes(attachment.id).await.unwrap(), Some(png(50_000)));
+        let attachment = db.attachments(message).await.unwrap().remove(0);
+        assert_eq!((attachment.width, attachment.height, attachment.size), (8, 4, 50_000));
+        until("Bob's own picture", async || db.avatar(conversation.id).await.unwrap() == Some(png(700))).await;
+
+        // A document from here comes to Bob encrypted, with its name and what opens it.
+        let count = held.lock().unwrap().len();
+        let waiting = db.enqueue(conversation.id, "", now_ms(), None, "").await.unwrap();
+        db.add_attachment(&NewAttachment { message: waiting, content_type: "application/pdf", file_name: "plan.pdf", size: 5, width: 0, height: 0, voice: false, looped: false, pointer: None, bytes: Some(b"plan!") }).await.unwrap();
+        account.commands.send(Command::Flush).ok().unwrap();
+        let is_file = |r: &UnsignedEvent| r.kind.as_u16() == FILE;
+        until("the file at Bob's", async || bob.got().await.iter().any(is_file)).await;
+        let got = bob.got().await.into_iter().find(is_file).unwrap();
+        let said = |name: &str| tag(&got, name).unwrap_or_default().to_owned();
+        assert_eq!([said("file-type"), said("encryption-algorithm"), said("name"), said("size")], ["application/pdf", "aes-gcm", "plan.pdf", "5"]);
+        let kept = nostr_files::fetch(&web, &got.content, 1000).await.unwrap();
+        assert_ne!(kept, b"plan!");
+        let pointer = Pointer { url: got.content.clone(), key: said("decryption-key"), nonce: said("decryption-nonce"), kept: String::new(), whole: String::new() };
+        assert_eq!(nostr_files::decrypt(&pointer, kept), Some(b"plan!".to_vec()));
+        // The copy that comes back is the same message, and the file was left once.
+        until("sent", async || db.message_shown(waiting).await.unwrap().unwrap().1.status == 0).await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert_eq!((account.texts("Bob").await.len(), held.lock().unwrap().len()), (2, count + 1));
+
+        // One that says it is small and is not waits to be asked for; one whose key is wrong fails.
+        let mut wrong = leave(b"something").await;
+        wrong.key = "ab".repeat(32);
+        for pointer in [leave(&vec![3; UNASKED_MAX as usize + 10]).await, wrong] {
+            bob.give(&[me], Kind::from(FILE), &pointer.url, &[["p", &me.to_hex()], ["file-type", "text/plain"], ["size", "9"], ["encryption-algorithm", "aes-gcm"], ["decryption-key", &pointer.key], ["decryption-nonce", &pointer.nonce]]).await;
+            let before = account.texts("Bob").await.len();
+            until("the next file", async || account.texts("Bob").await.len() >= before.max(3)).await;
+        }
+        until("both files", async || account.texts("Bob").await.len() == 4).await;
+        let ids: Vec<i64> = db.messages(conversation.id, i64::MAX, 2).await.unwrap().iter().map(|m| m.id).collect();
+        let mut files = vec![];
+        until("the large one's size", async || {
+            files = vec![db.attachments(ids[0]).await.unwrap().remove(0), db.attachments(ids[1]).await.unwrap().remove(0)];
+            files.sort_by_key(|f| -f.size);
+            files[0].size > UNASKED_MAX
+        }).await;
+        assert_eq!((files[0].state, files[1].size), (0, 9));
+        db.want_attachment(files[0].id).await.unwrap();
+        account.commands.send(Command::Fetch).ok().unwrap();
+        until("the large one, asked for", async || db.attachments(ids[0]).await.unwrap()[0].state == 1 || db.attachments(ids[1]).await.unwrap()[0].state == 1).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_conversation_is_started_and_an_account_removed_with_all_it_had() {
+        let (_relay, url) = relay().await;
+        let dir = folder("start");
+        let (bob, carol) = (Peer::new(&url, "Bob").await, Peer::new(&url, "Carol").await);
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let account = Account::start(&dir, &format!("{} {url}", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        let db = &account.shared.db;
+        let npub = |person: &Peer| person.key().to_bech32().unwrap();
+        for wrong in ["", " , ", "npub1nobody", &keys.secret_key().to_bech32().unwrap()] {
+            assert_eq!(start(db, account.id, wrong, &[], "").await, None, "{wrong}");
+        }
+        let with_bob = start(db, account.id, &format!(" nostr:{}\n", npub(&bob)), &[], "").await.unwrap();
+        account.commands.send(Command::Accept { conversation: with_bob }).ok().unwrap();
+        until("Bob's name", async || account.titled("Bob").await.is_some_and(|c| c.id == with_bob && !c.request)).await;
+        account.say("Bob", "hello Bob", None).await;
+        until("the message at Bob's", async || bob.got().await.iter().any(|r| r.content == "hello Bob")).await;
+        // A group of someone known and someone typed, and the same one again however it is asked for.
+        let group = start(db, account.id, &npub(&carol), &[bob.key().to_hex()], "Trip").await.unwrap();
+        assert_eq!(start(db, account.id, &format!("{},{},{}", npub(&bob), npub(&carol), me.to_bech32().unwrap()), &[], "").await, Some(group));
+        account.say("Trip", "hello both", None).await;
+        for person in [&bob, &carol] {
+            until("the group's message", async || person.got().await.iter().any(|r| r.content == "hello both" && tag(r, "subject") == Some("Trip"))).await;
+        }
+        assert_eq!(start(db, account.id, &me.to_hex(), &[], "").await, db.note_to_self(account.id).await.unwrap());
+        // Removed, it leaves nothing, and its thread stays quiet about it.
+        db.remove_account(account.id).await.unwrap();
+        account.shared.statuses.lock().unwrap().clear();
+        assert!(db.accounts().await.unwrap().is_empty() && db.conversations().await.unwrap().is_empty());
+        bob.write(&[me], "anyone?", Timestamp::now().as_secs(), &[]).await;
+        let shared = account.shared.clone();
+        drop(account);
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(shared.db.conversations().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn a_message_written_while_the_relay_is_down_goes_when_it_is_back() {
         let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
         let up = async || {
@@ -1363,35 +1904,47 @@ mod tests {
     }
 
     /// Not a test but something to try the window with: a relay of its own for ten minutes, and on it
-    /// Bob, who has written before, writes in a group too, and says back what he is told. The key to
-    /// sign in with goes to the file GINK_TRY names.
-    ///     GINK_TRY=FILE cargo test --lib nostr::tests::try_it -- --ignored
+    /// Bob, who has written before, sent a picture, writes in a group too, and says back what he is
+    /// told and reacts to it. The key to sign in with goes to the file GINK_TRY names, and Dave's
+    /// public key, whom nobody has written to, to the same with ".npub". GINK_TRY_PNG is the picture.
+    ///     GINK_TRY=FILE GINK_TRY_PNG=FILE cargo test --lib nostr::tests::try_it -- --ignored
     #[tokio::test]
     #[ignore]
     async fn try_it() {
         let (_relay, url) = relay().await;
-        let (bob, carol) = (Peer::new(&url, "Bob").await, Peer::new(&url, "Carol").await);
+        let (bob, carol, dave) = (Peer::new(&url, "Bob").await, Peer::new(&url, "Carol").await, Peer::new(&url, "Dave").await);
+        let ((files, _), web) = (nostr_files::tests::server().await, nostr_files::client(true));
+        let picture = std::fs::read(std::env::var("GINK_TRY_PNG").unwrap()).unwrap();
+        let face = nostr_files::leave(&web, std::slice::from_ref(&files), &picture).await.unwrap();
+        bob.publish(EventBuilder::new(Kind::Metadata, format!("{{\"name\":\"Bob\",\"picture\":\"{face}\"}}")).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 1))).await;
         let keys = Keys::generate();
         let me = keys.public_key();
         let then = Timestamp::now().as_secs() - 7200;
         bob.write(&[me], "Hello from before gink was here", then, &[]).await;
         bob.write(&[me, bob.key(), carol.key()], "And in a group", then + 60, &[["subject", "Weekend trip"]]).await;
         carol.write(&[me, bob.key(), carol.key()], "Hi both", then + 90, &[]).await;
-        std::fs::write(std::env::var("GINK_TRY").unwrap(), format!("{} {url}", keys.secret_key().to_bech32().unwrap())).unwrap();
+        let (kept, sent) = nostr_files::encrypt(&picture).unwrap();
+        let at = nostr_files::leave(&web, std::slice::from_ref(&files), &kept).await.unwrap();
+        bob.give(&[me], Kind::from(FILE), &at, &[["p", &me.to_hex()], ["file-type", "image/png"], ["encryption-algorithm", "aes-gcm"], ["decryption-key", &sent.key], ["decryption-nonce", &sent.nonce]]).await;
+        let file = std::env::var("GINK_TRY").unwrap();
+        std::fs::write(format!("{file}.npub"), dave.key().to_bech32().unwrap()).unwrap();
+        std::fs::write(file, format!("{} {url} {files}", keys.secret_key().to_bech32().unwrap())).unwrap();
         let (ends, mut told) = (Instant::now() + Duration::from_secs(600), HashSet::new());
         while Instant::now() < ends {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            for rumor in bob.got().await.into_iter().filter(|r| r.pubkey == me) {
+            for rumor in bob.got().await.into_iter().filter(|r| r.pubkey == me && words(r).is_some()) {
                 let id = rumor.id.unwrap().to_hex();
                 if told.insert(id.clone()) {
                     let to: Vec<PublicKey> = if tag(&rumor, "subject").is_some() { vec![me, bob.key(), carol.key()] } else { vec![me] };
+                    bob.give(&to, Kind::Reaction, "+", &[["e", &id]]).await;
                     bob.write(&to, &format!("You said: {}", rumor.content), Timestamp::now().as_secs() + 1, &[["e", &id]]).await;
                 }
             }
         }
     }
 
-    /// Over the relays people use, with keys made for it and thrown away: a message each way.
+    /// Over the relays and file servers people use, with keys made for it and thrown away: a message
+    /// each way, a file and a reaction.
     ///     cargo test --lib nostr::tests::over_public_relays -- --ignored --nocapture
     #[tokio::test]
     #[ignore]
@@ -1416,6 +1969,22 @@ mod tests {
         until("sent", async || account.shared.db.message_shown(id).await.unwrap().unwrap().1.status == 0).await;
         eprintln!("sent after {:?}, {:?}", sent.elapsed(), account.state());
         until("the answer", async || peer.got().await.iter().any(|r| r.content == "test back")).await;
+        // A file left on the public servers, and a reaction taken by the relays.
+        let db = &account.shared.db;
+        let (conversation, began) = (account.titled("gink test").await.unwrap().id, std::time::Instant::now());
+        let file = png(300_000);
+        let id = db.enqueue(conversation, "", now_ms(), None, "").await.unwrap();
+        db.add_attachment(&NewAttachment { message: id, content_type: "image/png", file_name: "test.png", size: file.len() as i64, width: 8, height: 4, voice: false, looped: false, pointer: None, bytes: Some(&file) }).await.unwrap();
+        let first = db.messages(conversation, i64::MAX, 100).await.unwrap()[0].id;
+        db.add_change(first, 0, "\u{1F602}").await.unwrap();
+        account.commands.send(Command::Flush).ok().unwrap();
+        until("the file and the reaction", async || peer.got().await.iter().filter(|r| r.kind == Kind::Reaction || r.kind.as_u16() == FILE).count() == 2).await;
+        eprintln!("file and reaction after {:?}", began.elapsed());
+        let got = peer.got().await.into_iter().find(|r| r.kind.as_u16() == FILE).unwrap();
+        let said = |name: &str| tag(&got, name).unwrap_or_default().to_owned();
+        let pointer = Pointer { url: got.content.clone(), key: said("decryption-key"), nonce: said("decryption-nonce"), kept: String::new(), whole: String::new() };
+        let bytes = nostr_files::fetch(&nostr_files::client(false), &pointer.url, 1 << 20).await.unwrap();
+        assert_eq!(nostr_files::decrypt(&pointer, bytes), Some(file));
         let connected = account.shared.db.servers(account.id).await.unwrap();
         eprintln!("{connected:?}\n{}", std::fs::read_to_string(dir.join("gsignal.log")).unwrap());
         let _ = std::fs::remove_dir_all(&dir);

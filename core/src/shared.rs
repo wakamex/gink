@@ -34,7 +34,7 @@ pub enum Command {
     MarkRead { conversation: i64 },
     /// Set the disappearing timer of a conversation with one person, in seconds; 0 turns it off.
     SetTimer { conversation: i64, seconds: u32 },
-    /// Accept a conversation that was held apart as a request.
+    /// A conversation was accepted that was held apart as a request, or was started by the user.
     Accept { conversation: i64 },
     /// Remove a member, by key, from a group the account administers.
     RemoveMember { conversation: i64, key: String },
@@ -44,6 +44,8 @@ pub enum Command {
     SetGroupPicture { conversation: i64, path: String },
     Typing { key: String, kind: i64, started: bool },
     ResetSession { key: String },
+    /// Fetch the attachments that wait, one of which the user asked for.
+    Fetch,
 }
 
 /// What is done to a message already in a conversation.

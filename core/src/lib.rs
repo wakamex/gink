@@ -3,6 +3,7 @@
 mod db;
 mod irc;
 mod nostr;
+mod nostr_files;
 mod log;
 mod shared;
 mod signal;
@@ -276,6 +277,52 @@ pub unsafe extern "C" fn gsc_account_add(core: *mut Core, protocol: *const c_cha
     start(&core.shared, &mut core.commands, id, &protocol, &device_name, "");
     core.shared.push(Event::Account(id));
     id
+}
+
+/// # Safety
+/// `core` came from `gsc_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_account_remove(core: *mut Core, account: i64) -> bool {
+    let core = unsafe { &mut *core };
+    // (a linked Signal device is known to its service, and would stay so)
+    if core.shared.statuses.lock().unwrap().get(&account).is_none_or(|s| s.protocol == "signal") {
+        return false;
+    }
+    if let Err(error) = core.runtime.block_on(core.shared.db.remove_account(account)) {
+        core.shared.update(account, |s| s.error = format!("the account was not removed: {error}"));
+        return false;
+    }
+    // (its thread ends once nothing can be told to it; what it still tries to keep has no account to belong to)
+    core.commands.remove(&account);
+    core.shared.statuses.lock().unwrap().remove(&account);
+    core.shared.push(Event::Account(account));
+    core.shared.push(Event::Conversations);
+    true
+}
+
+/// # Safety
+/// `core` came from `gsc_open`, `with` points to `nwith` conversations' ids, and the strings are
+/// NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_start(core: *mut Core, account: i64, with: *const i64, nwith: c_int, keys: *const c_char, title: *const c_char) -> i64 {
+    let core = unsafe { &mut *core };
+    let [keys, title] = [keys, title].map(|s| unsafe { CStr::from_ptr(s) }.to_string_lossy());
+    let db = &core.shared.db;
+    let started = core.runtime.block_on(async {
+        let mut known = vec![];
+        for i in 0..nwith.max(0) as usize {
+            if let Ok(Some((of, key, 0))) = db.conversation_key(unsafe { *with.add(i) }).await && of == account {
+                known.push(key);
+            }
+        }
+        nostr::start(db, account, &keys, &known, &title).await
+    });
+    let Some(conversation) = started else { return 0 };
+    core.shared.push(Event::Conversations);
+    if let Some(commands) = core.commands.get(&account) {
+        let _ = commands.send(Command::Accept { conversation });
+    }
+    conversation
 }
 
 /// # Safety
@@ -643,7 +690,10 @@ pub unsafe extern "C" fn gsc_attachments(core: *mut Core, message: i64, out: *mu
 pub unsafe extern "C" fn gsc_attachment_fetch(core: *mut Core, attachment: i64) {
     let core = unsafe { &mut *core };
     if core.runtime.block_on(core.shared.db.want_attachment(attachment)).is_ok() {
-        core.shared.fetch.notify_one();
+        // (whichever account it is of)
+        for commands in core.commands.values() {
+            let _ = commands.send(Command::Fetch);
+        }
     }
 }
 
@@ -751,9 +801,11 @@ pub unsafe extern "C" fn gsc_send(core: *mut Core, conversation: i64, text: *con
         // message of its own after them, as Signal's programs send them; the text goes with the
         // first file when there are no pictures or videos.
         let media = |name: &str| ["image/", "video/"].iter().any(|kind| signal::content_type(name).starts_with(kind));
-        let mut groups: Vec<Vec<&(String, Vec<u8>)>> = vec![read.iter().filter(|(name, _)| media(name)).collect()];
-        groups.extend(read.iter().filter(|(name, _)| !media(name)).map(|file| vec![file]));
-        if groups[0].is_empty() && groups.len() > 1 {
+        // On Nostr a message is a text or one file.
+        let apart = shared.statuses.lock().unwrap().get(&account).is_some_and(|s| s.protocol == "nostr");
+        let mut groups: Vec<Vec<&(String, Vec<u8>)>> = vec![read.iter().filter(|(name, _)| !apart && media(name)).collect()];
+        groups.extend(read.iter().filter(|(name, _)| apart || !media(name)).map(|file| vec![file]));
+        if groups[0].is_empty() && groups.len() > 1 && (!apart || text.is_empty()) {
             groups.remove(0);
         }
         let mut stored = vec![];

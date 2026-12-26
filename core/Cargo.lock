@@ -1435,6 +1435,7 @@ dependencies = [
 name = "gsignal_core"
 version = "0.0.0"
 dependencies = [
+ "aes-gcm",
  "base64 0.22.1",
  "ed25519-dalek",
  "futures",

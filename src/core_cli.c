@@ -16,6 +16,7 @@
 //   file TITLE | PATH | TEXT             (sends the file, with TEXT if any)
 //   files TITLE | PATH,PATH... | TEXT    (sends the files as one would attach them together)
 //   save TITLE | MESSAGE | PATH          (writes the message's first attachment to PATH)
+//   start KEYS | TITLE                   (begins a Nostr conversation with the people of these public keys; the title may be left out)
 //   accept TITLE                         (accepts a conversation held apart as a request)
 //   timer TITLE | SECONDS                (sets a conversation's disappearing timer; 0 turns it off)
 //   remove TITLE | KEY                   (removes a member, by key, from a group the account administers)
@@ -92,6 +93,14 @@ static void obey(gsc_core *core, char *line) {
     for (char *at = rest; at && nparts < 4; ) {
         part[nparts++] = at;
         if ((at = strstr(at, " | "))) *at = 0, at += 3;
+    }
+    if (!strcmp(verb, "start")) {  // KEYS [| TITLE], on the first Nostr account
+        gsc_account accounts[8];
+        int64_t account = 0;
+        for (int i = SDL_min(gsc_accounts(core, accounts, 8), 8) - 1; i >= 0; i--)
+            if (!strcmp(accounts[i].protocol, "nostr")) account = accounts[i].id;
+        if (!gsc_start(core, account, NULL, 0, part[0], nparts > 1 ? part[1] : "")) printf("not started\n");
+        return;
     }
     nconversations = gsc_conversations(core, conversations, 1024);
     const gsc_conversation *c = NULL;
