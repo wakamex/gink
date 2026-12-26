@@ -1794,10 +1794,11 @@ mod tests {
         until("both files", async || account.texts("Bob").await.len() == 4).await;
         let ids: Vec<i64> = db.messages(conversation.id, i64::MAX, 2).await.unwrap().iter().map(|m| m.id).collect();
         let mut files = vec![];
+        // (a message is stored a moment before its file)
         until("the large one's size", async || {
-            files = vec![db.attachments(ids[0]).await.unwrap().remove(0), db.attachments(ids[1]).await.unwrap().remove(0)];
+            files = [db.attachments(ids[0]).await.unwrap(), db.attachments(ids[1]).await.unwrap()].into_iter().flatten().collect::<Vec<_>>();
             files.sort_by_key(|f| -f.size);
-            files[0].size > UNASKED_MAX
+            files.len() == 2 && files[0].size > UNASKED_MAX
         }).await;
         assert_eq!((files[0].state, files[1].size), (0, 9));
         db.want_attachment(files[0].id).await.unwrap();
