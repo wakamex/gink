@@ -341,7 +341,7 @@ async fn session(shared: &Arc<Shared>, account: i64, device_name: &str, commands
                     shared.update(account, |s| s.error = result.err().unwrap_or_default());
                 }
                 // (the user asked, so the limit on how often the core does it by itself does not apply)
-                Some(Command::Fetch) => shared.fetch.notify_one(),
+                Some(Command::Fetch | Command::Blocks) => shared.fetch.notify_one(),
                 Some(Command::ResetSession { key }) => {
                     let result = match ServiceId::parse_from_service_id_string(&key) {
                         Some(person @ ServiceId::Aci(_)) => client.send_session_reset(&person, now_ms() as u64).await.map_err(text),

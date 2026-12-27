@@ -12,8 +12,8 @@
 //!
 //! What a relay holds is asked for at each connection, from LOOKBACK before it last gave everything,
 //! since a wrap's time is up to two days earlier than its sending. Nothing is published but messages,
-//! with their reactions and files: the account's profile and relay lists are left as its other
-//! programs have them.
+//! with their reactions and files, whom the user blocks (nostr_blocks.rs), and what they report: the
+//! account's profile and relay lists are left as its other programs have them.
 //!
 //! Files and people's pictures are fetched from wherever their senders keep them, which tells that
 //! server the user's address: so only in conversations the user has accepted, or when asked.
@@ -33,6 +33,7 @@ use tokio::sync::{mpsc, Notify};
 use tokio::time::Instant;
 
 use crate::db::{Db, NewAttachment, NewMessage, Waiting};
+use crate::nostr_blocks::{self, List};
 use crate::nostr_files::{self, Missing, Pointer};
 use crate::shared::{now_ms, Command, Event, Shared, State};
 use crate::signal::image_size;
@@ -227,6 +228,11 @@ struct Backend {
     /// Told when files, or people's pictures, may wait to be fetched.
     files: Notify,
     pictures: Notify,
+    blocks: Notify,
+    /// The account's block list as published, once a relay has given it.
+    block_list: RefCell<Option<Signed>>,
+    /// How many relays answered the last time someone was looked up.
+    answered: Cell<usize>,
     servers: Vec<String>,
     web: reqwest::Client,
     /// What went wrong with the sending, for the status bar; "" when nothing did.
@@ -398,6 +404,10 @@ pub async fn start(db: &Db, account: i64, typed: &str, known: &[String], title: 
     people.remove(&me);
     for person in &people {
         meet(db, account, person).await.ok()?;
+        // (whom the user writes to is not to stay blocked, out of sight)
+        if db.is_blocked(account, &person.to_hex()).await.ok()? {
+            db.unblock(account, &person.to_hex()).await.ok()?;
+        }
     }
     let (id, _) = conversation(db, account, &me, &people, clean(title, TITLE_MAX), i64::MAX).await.ok()?;
     accept(db, account, id, &people).await.ok()?;
@@ -473,6 +483,9 @@ impl Backend {
             names: Notify::new(),
             files: Notify::new(),
             pictures: Notify::new(),
+            blocks: Notify::new(),
+            block_list: RefCell::default(),
+            answered: Cell::new(0),
             servers: sign_in.servers,
             web: nostr_files::client(private),
             trouble: RefCell::default(),
@@ -530,6 +543,7 @@ impl Backend {
         tokio::task::spawn_local(self.clone().keep_sending());
         tokio::task::spawn_local(self.clone().keep_files());
         tokio::task::spawn_local(self.clone().keep_pictures());
+        tokio::task::spawn_local(self.clone().keep_blocks());
         // Messages are shown in the order they came to be kept here, so what the relays hold is put
         // in order once all of them have given it.
         let mut gathering = Some(Gathered { waited: inbox.iter().cloned().collect(), ..Default::default() });
@@ -594,6 +608,7 @@ impl Backend {
                     Some(Command::Flush) => self.flush.notify_one(),
                     Some(Command::MarkRead { conversation }) => self.mark_read(conversation).await,
                     Some(Command::Fetch) => self.files.notify_one(),
+                    Some(Command::Blocks) => self.blocks.notify_one(),
                     // (one just started too, with people whose names and relays are not known yet)
                     Some(Command::Accept { .. }) => {
                         self.names.notify_one();
@@ -734,6 +749,9 @@ impl Backend {
         let (db, account) = (&self.shared.db, self.account);
         let Some(id) = rumor.id.map(|id| id.to_hex()) else { return Ok(()) };
         let from = if rumor.pubkey == self.me() { String::new() } else { rumor.pubkey.to_hex() };
+        if db.is_blocked(account, &from).await.map_err(text)? {
+            return Ok(());
+        }
         let mut touched = vec![];
         if rumor.kind == Kind::Reaction {
             let Some(target) = tag(rumor, "e") else { return Ok(()) };
@@ -784,6 +802,11 @@ impl Backend {
         if expires_ms.is_some_and(|at| at <= now) {
             return Ok(());
         }
+        // Someone blocked is not heard, in groups either.
+        let whose = if rumor.pubkey == me && others.len() == 1 { others.first().map(|other| other.to_hex()) } else { Some(rumor.pubkey.to_hex()) };
+        if db.is_blocked(account, &whose.unwrap_or_default()).await.map_err(text)? {
+            return Ok(());
+        }
         for person in others.iter().chain([&rumor.pubkey]) {
             meet(db, account, person).await?;
         }
@@ -794,7 +817,10 @@ impl Backend {
         } else {
             db.hold_if_unasked(conversation, &from).await.map_err(text)?
         };
-        if made || changed {
+        // A stranger who repeats what a blocked person wrote is blocked too, without a word: the
+        // message is kept, for the list of those blocked.
+        let spam = !outgoing && !db.accepted(conversation).await.map_err(text)? && nostr_blocks::is_spam(db, account, &from, &words).await.map_err(text)?;
+        if (made || changed) && !spam {
             self.shared.push(Event::Conversations);
         }
         // (a reply names what it answers in an "e" tag, or as a quote in a "q" tag)
@@ -815,6 +841,12 @@ impl Backend {
             }
             if let Some(at) = expires_ms {
                 db.set_expires(message, at).await.map_err(text)?;
+            }
+            if spam {
+                db.block(account, &from, true).await.map_err(text)?;
+                self.blocks.notify_one();
+                self.names.notify_one();
+                return Ok(());
             }
             self.shared.push(Event::Message { account, conversation, message });
             break;
@@ -887,7 +919,10 @@ impl Backend {
     async fn look_up(&self, people: Vec<PublicKey>) -> Result<(), String> {
         let mut relays = self.lookup.clone();
         relays.extend(self.inbox.borrow().iter().filter(|url| !self.lookup.contains(url)).cloned());
-        let wanted = Filter::new().kinds([Kind::Metadata, Kind::RelayList, Kind::InboxRelays]).authors(people.iter().copied());
+        let me = self.me();
+        // (the account's own block list with its own profile; what others publish of theirs is not looked at)
+        let kinds = [Kind::Metadata, Kind::RelayList, Kind::InboxRelays, Kind::MuteList];
+        let wanted = Filter::new().kinds(kinds.into_iter().filter(|kind| *kind != Kind::MuteList || people.contains(&me))).authors(people.iter().copied());
         let mut answers: futures::stream::FuturesUnordered<_> = relays.iter().map(|url| {
             let wanted = wanted.clone();
             async move {
@@ -897,11 +932,12 @@ impl Backend {
                 end.map(|()| events)
             }
         }).collect();
-        let (mut newest, mut answered, mut until) = (HashMap::<(PublicKey, Kind), Signed>::new(), false, Instant::now() + 2 * ANSWER);
+        let (mut newest, mut answered, mut until) = (HashMap::<(PublicKey, Kind), Signed>::new(), 0, Instant::now() + 2 * ANSWER);
         while let Ok(Some(answer)) = tokio::time::timeout_at(until, answers.next()).await {
             let Ok(events) = answer else { continue };
-            if !answered {
-                (answered, until) = (true, Instant::now() + REST);
+            answered += 1;
+            if answered == 1 {
+                until = Instant::now() + REST;
             }
             for event in events.into_iter().filter(|e| people.contains(&e.pubkey)) {
                 let held = newest.entry((event.pubkey, event.kind)).or_insert_with(|| event.clone());
@@ -910,8 +946,14 @@ impl Backend {
                 }
             }
         }
-        if !answered {
+        self.answered.set(answered);
+        if answered == 0 {
             return Err("no Nostr relay answered".into());
+        }
+        if let Some(list) = newest.remove(&(me, Kind::MuteList))
+            && let Err(error) = self.take_blocks(list).await
+        {
+            crate::log::line(&format!("nostr: the account's block list was not read: {error}"));
         }
         let private = self.lookup.iter().any(RelayUrl::is_local_addr);
         let mut names = vec![];
@@ -963,7 +1005,7 @@ impl Backend {
         Ok(())
     }
 
-    /// Everybody the account has a conversation with, itself included.
+    /// Everybody the account has a conversation with or blocks, itself included.
     async fn everybody(&self) -> Result<BTreeSet<PublicKey>, String> {
         let mut people = BTreeSet::from([self.me()]);
         for (_, key) in self.shared.db.conversation_keys(self.account, DIRECT).await.map_err(text)? {
@@ -972,6 +1014,7 @@ impl Backend {
         for (id, _) in self.shared.db.conversation_keys(self.account, GROUP).await.map_err(text)? {
             people.extend(self.shared.db.members(id).await.map_err(text)?.iter().filter_map(|(key, _)| PublicKey::from_hex(key).ok()));
         }
+        people.extend(self.shared.db.blocked(self.account).await.map_err(text)?.iter().filter_map(|person| PublicKey::from_hex(&person.key).ok()));
         Ok(people)
     }
 
@@ -998,6 +1041,119 @@ impl Backend {
                 return;
             }
         }
+    }
+
+    /// Blocks whom a published block list has that was not known yet, and unblocks whom it no longer
+    /// has. What the user did here since, and is still to be published, stays as they did it.
+    async fn take_blocks(&self, list: Signed) -> Result<(), String> {
+        let (db, account, at) = (&self.shared.db, self.account, list.created_at.as_secs() as i64);
+        if self.block_list.borrow().as_ref().is_some_and(|held| held.created_at >= list.created_at) {
+            return Ok(());
+        }
+        // (kept even if it cannot be read, so that it is not taken for missing and written over)
+        *self.block_list.borrow_mut() = Some(list.clone());
+        let mut people = List::open(&self.keys, &list)?.people();
+        people.remove(&self.me().to_hex());
+        if at <= db.blocks_time(account).await.map_err(text)? {
+            return Ok(());
+        }
+        let known: BTreeSet<String> = db.listed_blocks(account).await.map_err(text)?.into_iter().collect();
+        for key in people.difference(&known) {
+            let Ok(person) = PublicKey::from_hex(key) else { continue };
+            meet(db, account, &person).await?;
+            if !db.is_blocked(account, key).await.map_err(text)? {
+                nostr_blocks::block(db, account, key).await.map_err(text)?;
+            }
+            db.set_listed(account, key, true).await.map_err(text)?;
+        }
+        for key in known.difference(&people) {
+            if db.is_blocked(account, key).await.map_err(text)? {
+                db.unblock(account, key).await.map_err(text)?;
+            }
+            db.set_listed(account, key, false).await.map_err(text)?;
+        }
+        db.set_blocks_time(account, at).await.map_err(text)?;
+        self.names.notify_one();
+        self.shared.push(Event::Conversations);
+        Ok(())
+    }
+
+    /// Publishes whom the user blocked, unblocked and reported, now and whenever told, and again a while after a failure.
+    async fn keep_blocks(self: Rc<Self>) {
+        let mut failures = 0;
+        loop {
+            // (one does not wait for the other to be taken)
+            let (list, reports) = (self.publish_blocks().await, self.publish_reports().await);
+            match list.and(reports) {
+                Ok(()) => failures = 0,
+                Err(error) => {
+                    failures += 1;
+                    crate::log::line(&format!("nostr: blocks were not published: {error}"));
+                },
+            }
+            let again = if failures == 0 { STALE } else { STALE.min(RETRY * (1 << failures.min(10))) };
+            tokio::select! {
+                _ = self.blocks.notified() => {},
+                _ = tokio::time::sleep(again) => {},
+            }
+        }
+    }
+
+    async fn publish_reports(&self) -> Result<(), String> {
+        let (db, account) = (&self.shared.db, self.account);
+        for (person, what) in db.reports(account).await.map_err(text)? {
+            let report = EventBuilder::new(Kind::Reporting, "").tag(Tag::parse(["p", &person, &what]).map_err(text)?).finalize(&self.keys).map_err(text)?;
+            self.publish(&report).await?;
+            db.set_report(account, &person, "").await.map_err(text)?;
+        }
+        Ok(())
+    }
+
+    async fn publish_blocks(&self) -> Result<(), String> {
+        let (db, account) = (&self.shared.db, self.account);
+        if db.unpublished_blocks(account).await.map_err(text)?.is_empty() {
+            return Ok(());
+        }
+        // The list is replaced as a whole, by whichever program changes it, so the newest is asked for
+        // first; and one that is not found is taken for missing only on the word of two relays.
+        self.look_up(vec![self.me()]).await?;
+        let changes = db.unpublished_blocks(account).await.map_err(text)?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        let (held, known) = (self.block_list.borrow().clone(), db.blocks_time(account).await.map_err(text)?);
+        let before = held.as_ref().map_or(0, |list| list.created_at.as_secs());
+        if (before as i64) < known {
+            return Err("the relays did not give the list as it is now".into());
+        }
+        if held.is_none() && self.answered.get() < self.lookup.len().min(2) {
+            return Err("too few relays answered to tell whether there is a list".into());
+        }
+        let mut list = held.map_or_else(|| Ok(List::default()), |list| List::open(&self.keys, &list))?;
+        for (person, blocked) in &changes {
+            list.set(person, *blocked);
+        }
+        let list = list.seal(&self.keys, Timestamp::from(Timestamp::now().as_secs().max(before + 1)))?;
+        self.publish(&list).await?;
+        for (person, blocked) in &changes {
+            db.set_listed(account, person, *blocked).await.map_err(text)?;
+        }
+        db.set_blocks_time(account, list.created_at.as_secs() as i64).await.map_err(text)?;
+        *self.block_list.borrow_mut() = Some(list);
+        Ok(())
+    }
+
+    /// Puts something of the account's own on the relays such things are looked for on.
+    async fn publish(&self, event: &Signed) -> Result<(), String> {
+        let up = self.connected(&self.lookup).await;
+        if up.is_empty() {
+            return Err("no Nostr relay can be reached".into());
+        }
+        let sent = self.client.send_event(event).to(up.iter().map(|relay| relay.url().clone())).ok_timeout(ANSWER).await.map_err(text)?;
+        if sent.success.keys().any(|url| keeps(url)) {
+            return Ok(());
+        }
+        Err(sent.failed.into_iter().map(|(url, error)| format!("{url}: {}", clean(&error, 200))).collect::<Vec<_>>().join("; "))
     }
 
     /// Sends what waits in the database, now and whenever told, and again a while after a failure.
@@ -1860,6 +2016,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The block list an account's other program would find.
+    async fn block_list(by: &Peer, keys: &Keys) -> BTreeSet<String> {
+        let found = by.client.fetch_events(Filter::new().kind(Kind::MuteList).author(keys.public_key())).await.unwrap();
+        found.into_iter().max_by_key(|e| e.created_at).map_or_else(BTreeSet::new, |list| List::open(keys, &list).unwrap().people())
+    }
+
+    #[tokio::test]
+    async fn someone_blocked_is_not_heard_and_who_repeats_them_is_blocked_too() {
+        let (_relay, url) = relay().await;
+        let dir = folder("blocks");
+        let (bob, spam, again, carol, dave) = (Peer::new(&url, "Bob").await, Peer::new(&url, "Spam").await, Peer::new(&url, "Again").await, Peer::new(&url, "Carol").await, Peer::new(&url, "Dave").await);
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let hex = |p: &Peer| p.key().to_hex();
+        // The phone has blocked Dave already, in the form 0xchat uses, and keeps a word there.
+        let theirs = async |people: &[&Peer], at: u64| {
+            let private = people.iter().map(|p| vec!["p".to_owned(), hex(p), String::new()]).chain([vec!["word".to_owned(), "casino".into()]]).collect::<Vec<_>>();
+            let content = nostr::nips::nip04::encrypt(keys.secret_key(), &me, serde_json::to_string(&private).unwrap()).unwrap();
+            let list = EventBuilder::new(Kind::MuteList, content).custom_created_at(Timestamp::from(at)).finalize(&keys).unwrap();
+            assert!(!bob.client.send_event(&list).await.unwrap().success.is_empty());
+        };
+        let now = Timestamp::now().as_secs();
+        theirs(&[&dave], now - 100).await;
+        let account = Account::start(&dir, &format!("{} {url}", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        let db = &account.shared.db;
+        let titles = async || db.conversations().await.unwrap().into_iter().map(|c| c.title).collect::<BTreeSet<_>>();
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        let pitch = "I usually don't message first, but I made an exception for you. Take a look: https://u.to/6TLkIg";
+        dave.write(&[me], "blocked on the phone", now, &[]).await;
+        bob.write(&[me], "hello, it is Bob", now, &[]).await;
+        spam.write(&[me], pitch, now, &[]).await;
+        again.write(&[me], &pitch.replace("6TLkIg", "other"), now, &[]).await;
+        until("those not blocked", async || titles().await == set(&["Bob", "Spam", "Again"])).await;
+        // Blocked, Spam goes, with the one already here who wrote the same.
+        nostr_blocks::block(db, account.id, &hex(&spam)).await.unwrap();
+        db.set_report(account.id, &hex(&spam), "spam").await.unwrap();
+        account.commands.send(Command::Blocks).ok().unwrap();
+        assert_eq!(titles().await, set(&["Bob"]));
+        until("the published list", async || block_list(&bob, &keys).await == [hex(&dave), hex(&spam), hex(&again)].into()).await;
+        until("the report", async || bob.client.fetch_events(Filter::new().kind(Kind::Reporting).author(me)).await.unwrap().iter().any(|e| e.tags.iter().any(|t| t.as_slice() == ["p", hex(&spam).as_str(), "spam"]))).await;
+        // Another who writes it is blocked as it comes; what is written after that is not kept.
+        carol.write(&[me], &pitch.to_uppercase(), now + 1, &[]).await;
+        until("Carol blocked", async || db.is_blocked(account.id, &hex(&carol)).await.unwrap()).await;
+        carol.write(&[me, bob.key()], "in a group", now + 2, &[]).await;
+        bob.write(&[me], "still here", now + 3, &[]).await;
+        until("Bob's next", async || account.texts("Bob").await.len() == 2).await;
+        assert_eq!(titles().await, set(&["Bob"]));
+        let blocked = async || db.blocked(account.id).await.unwrap();
+        until("their names", async || blocked().await.iter().map(|b| (b.name.as_str(), b.by_itself)).collect::<BTreeSet<_>>() == [("Carol", true), ("Again", true), ("Spam", false), ("Dave", false)].into()).await;
+        assert!(blocked().await.iter().any(|b| b.name == "Spam" && b.text == pitch));
+        until("Carol published", async || block_list(&bob, &keys).await.contains(&hex(&carol))).await;
+        // Unblocked, Carol is heard again and may say it; the phone unblocks Dave and the rest, but for Spam.
+        db.unblock(account.id, &hex(&carol)).await.unwrap();
+        account.commands.send(Command::Blocks).ok().unwrap();
+        until("Carol taken out", async || !block_list(&bob, &keys).await.contains(&hex(&carol))).await;
+        carol.write(&[me], pitch, now + 4, &[]).await;
+        until("Carol heard", async || account.texts("Carol").await.len() == 2).await;
+        theirs(&[&spam], now + 1000).await;
+        // (it is asked for again before the next change is published)
+        nostr_blocks::block(db, account.id, &hex(&bob)).await.unwrap();
+        account.commands.send(Command::Blocks).ok().unwrap();
+        until("both sides' changes", async || block_list(&carol, &keys).await == [hex(&spam), hex(&bob)].into()).await;
+        until("Dave unblocked", async || db.blocked(account.id).await.unwrap().len() == 2).await;
+        dave.write(&[me], "heard now", now + 5, &[]).await;
+        // Whom the user writes to is not blocked any more, and their conversation is shown.
+        start(db, account.id, &hex(&bob), &[], "").await.unwrap();
+        assert!(!db.is_blocked(account.id, &hex(&bob)).await.unwrap() && titles().await.contains("Bob"));
+        until("Dave heard", async || account.texts("Dave").await.last().is_some_and(|t| t == "heard now")).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[tokio::test]
     async fn a_name_and_relays_published_later_are_found_when_needed() {
         let (_relay, url) = relay().await;
@@ -1970,12 +2198,22 @@ mod tests {
         let (kept, sent) = nostr_files::encrypt(&picture).unwrap();
         let at = nostr_files::leave(&web, std::slice::from_ref(&files), &kept).await.unwrap();
         bob.give(&[me], Kind::from(FILE), &at, &[["p", &me.to_hex()], ["file-type", "image/png"], ["encryption-algorithm", "aes-gcm"], ["decryption-key", &sent.key], ["decryption-nonce", &sent.nonce]]).await;
+        // (two strangers write the same, and a third once somebody is blocked)
+        let pitch = "I usually don't message first, but I made an exception for you. Take a look: https://example.com/6TLkIg";
+        let (one, two, three) = (Peer::new(&url, "Ilya").await, Peer::new(&url, "Olga").await, Peer::new(&url, "Vera").await);
+        one.write(&[me], pitch, then + 120, &[]).await;
+        two.write(&[me], pitch, then + 130, &[]).await;
+        let mut third = false;
         let file = std::env::var("GINK_TRY").unwrap();
         std::fs::write(format!("{file}.npub"), dave.key().to_bech32().unwrap()).unwrap();
         std::fs::write(file, format!("{} {url} {files}", keys.secret_key().to_bech32().unwrap())).unwrap();
         let (ends, mut told) = (Instant::now() + Duration::from_secs(600), HashSet::new());
         while Instant::now() < ends {
             tokio::time::sleep(Duration::from_millis(300)).await;
+            if !third && !block_list(&bob, &keys).await.is_empty() {
+                three.write(&[me], pitch, Timestamp::now().as_secs(), &[]).await;
+                third = true;
+            }
             for rumor in bob.got().await.into_iter().filter(|r| r.pubkey == me && words(r).is_some()) {
                 let id = rumor.id.unwrap().to_hex();
                 if told.insert(id.clone()) {

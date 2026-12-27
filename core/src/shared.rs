@@ -46,6 +46,8 @@ pub enum Command {
     ResetSession { key: String },
     /// Fetch the attachments that wait, one of which the user asked for.
     Fetch,
+    /// Tell the service whom the user blocked, unblocked or reported.
+    Blocks,
 }
 
 /// What is done to a message already in a conversation.

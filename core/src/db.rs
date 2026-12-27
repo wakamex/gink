@@ -274,7 +274,30 @@ CREATE INDEX reaction_events_by_message ON reaction_events (message_id);
 ",
     // The window draws WebP now: people whose picture was one, noted as none, are asked about again.
     "DELETE FROM pictures WHERE bytes IS NULL AND account_id IN (SELECT id FROM accounts WHERE protocol = 'nostr');",
+    // Whom an account blocks, and what blocked people wrote.
+    "
+ALTER TABLE people ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;      -- 1 by the user, 2 for repeating what is in `spam`, -1 unblocked, who is not blocked for that again
+ALTER TABLE people ADD COLUMN blocked_ms INTEGER NOT NULL DEFAULT 0;   -- when
+ALTER TABLE people ADD COLUMN listed INTEGER NOT NULL DEFAULT 0;       -- whether the account's published block list has them
+ALTER TABLE people ADD COLUMN report TEXT NOT NULL DEFAULT '';         -- what they are still to be reported for
+ALTER TABLE conversations ADD COLUMN blocked INTEGER NOT NULL DEFAULT 0;   -- kept, and not shown
+ALTER TABLE accounts ADD COLUMN blocks_s INTEGER NOT NULL DEFAULT 0;   -- when the newest block list known was published
+CREATE TABLE spam (
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    mark TEXT NOT NULL,             -- what a message is told by (nostr_blocks.rs)
+    key TEXT NOT NULL,              -- the blocked person who wrote it
+    PRIMARY KEY (account_id, mark, key)
+) WITHOUT ROWID;
+",
 ];
+
+/// Someone an account blocks.
+pub struct Blocked {
+    pub key: String,
+    pub name: String,
+    pub by_itself: bool,
+    pub text: String,
+}
 
 pub struct Account {
     pub id: i64,
@@ -512,7 +535,7 @@ impl Db {
     /// The people in the conversations the user has accepted, by key.
     pub async fn accepted_people(&self, account: i64) -> sqlx::Result<Vec<String>> {
         sqlx::query_scalar(
-            "SELECT key FROM conversations WHERE account_id = ?1 AND kind = 0 AND accepted
+            "SELECT key FROM conversations WHERE account_id = ?1 AND kind = 0 AND accepted AND blocked = 0
              UNION SELECT m.key FROM members m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = ?1 AND c.accepted",
         )
         .bind(account)
@@ -686,6 +709,7 @@ impl Db {
                     c.editable
              FROM conversations c
              LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
+             WHERE c.blocked = 0
              ORDER BY COALESCE(m.id, 0) DESC, c.title COLLATE NOCASE",
         )
         .fetch_all(&self.0)
@@ -824,6 +848,117 @@ impl Db {
         Ok(done.rows_affected() > 0)
     }
 
+    /// Blocks a person (`by_itself`: for repeating what a blocked person wrote): their conversation, and
+    /// the groups they wrote in that were not accepted, are no longer shown, and nothing in them is unread.
+    pub async fn block(&self, account: i64, key: &str, by_itself: bool) -> sqlx::Result<()> {
+        let mut tx = self.0.begin().await?;
+        let now = crate::shared::now_ms();
+        sqlx::query("UPDATE people SET blocked = ?3, blocked_ms = ?4 WHERE account_id = ?1 AND key = ?2").bind(account).bind(key).bind(if by_itself { 2 } else { 1 }).bind(now).execute(&mut *tx).await?;
+        sqlx::query(
+            "UPDATE conversations SET blocked = 1 WHERE account_id = ?1 AND ((kind = 0 AND key = ?2)
+               OR (kind = 1 AND accepted = 0 AND EXISTS (SELECT 1 FROM messages WHERE conversation_id = conversations.id AND sender = ?2)))",
+        )
+        .bind(account)
+        .bind(key)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("UPDATE messages SET read_ms = ?2 WHERE outgoing = 0 AND read_ms IS NULL AND conversation_id IN (SELECT id FROM conversations WHERE account_id = ?1 AND blocked)").bind(account).bind(now).execute(&mut *tx).await?;
+        tx.commit().await
+    }
+
+    /// Unblocks a person and shows their conversations again. What was on the spam list for having
+    /// been written by them comes off it.
+    pub async fn unblock(&self, account: i64, key: &str) -> sqlx::Result<()> {
+        let mut tx = self.0.begin().await?;
+        for query in [
+            "UPDATE people SET blocked = -1, report = '' WHERE account_id = ?1 AND key = ?2 AND blocked > 0",
+            "UPDATE conversations SET blocked = 0 WHERE account_id = ?1 AND ((kind = 0 AND key = ?2) OR EXISTS (SELECT 1 FROM messages WHERE conversation_id = conversations.id AND sender = ?2))",
+            "DELETE FROM spam WHERE account_id = ?1 AND key = ?2",
+        ] {
+            sqlx::query(query).bind(account).bind(key).execute(&mut *tx).await?;
+        }
+        tx.commit().await
+    }
+
+    pub async fn is_blocked(&self, account: i64, key: &str) -> sqlx::Result<bool> {
+        Ok(sqlx::query_scalar("SELECT blocked > 0 FROM people WHERE account_id = ? AND key = ?").bind(account).bind(key).fetch_optional(&self.0).await?.unwrap_or(false))
+    }
+
+    /// The people an account blocks, the newest first, each with the last thing they wrote.
+    pub async fn blocked(&self, account: i64) -> sqlx::Result<Vec<Blocked>> {
+        let rows = sqlx::query(
+            "SELECT p.key, p.name, p.blocked = 2, COALESCE((SELECT m.text FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = p.account_id AND m.sender = p.key ORDER BY m.id DESC LIMIT 1), '')
+             FROM people p WHERE p.account_id = ? AND p.blocked > 0 ORDER BY p.blocked_ms DESC, p.key",
+        )
+        .bind(account)
+        .fetch_all(&self.0)
+        .await?;
+        Ok(rows.iter().map(|r| Blocked { key: r.get(0), name: r.get(1), by_itself: r.get(2), text: r.get(3) }).collect())
+    }
+
+    /// The newest of what a person wrote to the account.
+    pub async fn texts_by(&self, account: i64, key: &str) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar("SELECT m.text FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = ? AND m.sender = ? AND m.text != '' ORDER BY m.id DESC LIMIT 200").bind(account).bind(key).fetch_all(&self.0).await
+    }
+
+    /// What was written in the conversations not accepted, with who wrote it.
+    pub async fn strangers_texts(&self, account: i64) -> sqlx::Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT m.sender, m.text FROM messages m JOIN conversations c ON c.id = m.conversation_id WHERE c.account_id = ? AND c.accepted = 0 AND c.blocked = 0 AND m.outgoing = 0 AND m.text != ''").bind(account).fetch_all(&self.0).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    pub async fn add_spam(&self, account: i64, key: &str, mark: &str) -> sqlx::Result<()> {
+        sqlx::query("INSERT OR IGNORE INTO spam (account_id, mark, key) VALUES (?, ?, ?)").bind(account).bind(mark).bind(key).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Whether a mark is on the spam list, for a person who is neither accepted nor was unblocked by hand.
+    pub async fn spam(&self, account: i64, key: &str, mark: &str) -> sqlx::Result<bool> {
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM spam WHERE account_id = ?1 AND mark = ?3) AND NOT EXISTS (SELECT 1 FROM people WHERE account_id = ?1 AND key = ?2 AND (accepted OR blocked = -1))")
+            .bind(account)
+            .bind(key)
+            .bind(mark)
+            .fetch_one(&self.0)
+            .await
+    }
+
+    /// The people whom the account's published block list has and should not (false), or lacks (true).
+    pub async fn unpublished_blocks(&self, account: i64) -> sqlx::Result<Vec<(String, bool)>> {
+        let rows = sqlx::query("SELECT key, blocked > 0 FROM people WHERE account_id = ? AND (blocked > 0) != listed").bind(account).fetch_all(&self.0).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
+    /// Those the published block list is known to have.
+    pub async fn listed_blocks(&self, account: i64) -> sqlx::Result<Vec<String>> {
+        sqlx::query_scalar("SELECT key FROM people WHERE account_id = ? AND listed").bind(account).fetch_all(&self.0).await
+    }
+
+    pub async fn set_listed(&self, account: i64, key: &str, listed: bool) -> sqlx::Result<()> {
+        sqlx::query("UPDATE people SET listed = ?3 WHERE account_id = ?1 AND key = ?2").bind(account).bind(key).bind(listed).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// When the newest block list known was published, in seconds; 0 when none is known.
+    pub async fn blocks_time(&self, account: i64) -> sqlx::Result<i64> {
+        Ok(sqlx::query_scalar("SELECT blocks_s FROM accounts WHERE id = ?").bind(account).fetch_optional(&self.0).await?.unwrap_or(0))
+    }
+
+    pub async fn set_blocks_time(&self, account: i64, at_s: i64) -> sqlx::Result<()> {
+        sqlx::query("UPDATE accounts SET blocks_s = ?2 WHERE id = ?1").bind(account).bind(at_s).execute(&self.0).await?;
+        Ok(())
+    }
+
+    /// Notes what a person is to be reported for; "" once that is done.
+    pub async fn set_report(&self, account: i64, key: &str, what: &str) -> sqlx::Result<()> {
+        sqlx::query("UPDATE people SET report = ?3 WHERE account_id = ?1 AND key = ?2").bind(account).bind(key).bind(what).execute(&self.0).await?;
+        Ok(())
+    }
+
+    pub async fn reports(&self, account: i64) -> sqlx::Result<Vec<(String, String)>> {
+        let rows = sqlx::query("SELECT key, report FROM people WHERE account_id = ? AND report != ''").bind(account).fetch_all(&self.0).await?;
+        Ok(rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+    }
+
     /// A conversation of the account's by its key: its id and title.
     pub async fn conversation_by_key(&self, account: i64, key: &str) -> sqlx::Result<Option<(i64, String)>> {
         let row = sqlx::query("SELECT id, title FROM conversations WHERE account_id = ? AND key = ?").bind(account).bind(key).fetch_optional(&self.0).await?;
@@ -884,7 +1019,7 @@ impl Db {
              FROM messages m
              JOIN conversations c ON c.id = m.conversation_id
              LEFT JOIN people p ON p.account_id = c.account_id AND p.key = m.sender
-             WHERE m.kind = 0 AND m.text LIKE ?1 ESCAPE '\\'
+             WHERE m.kind = 0 AND c.blocked = 0 AND m.text LIKE ?1 ESCAPE '\\'
              ORDER BY m.id DESC LIMIT ?2",
         )
         .bind(pattern)
@@ -1160,7 +1295,7 @@ impl Db {
     pub async fn pending_attachments(&self, account: i64, max_size: i64, strangers: bool) -> sqlx::Result<Vec<(i64, i64, i64, Vec<u8>)>> {
         let rows = sqlx::query(
             "SELECT a.id, m.conversation_id, a.message_id, a.pointer FROM attachments a JOIN messages m ON m.id = a.message_id JOIN conversations c ON c.id = m.conversation_id
-             WHERE c.account_id = ? AND a.bytes IS NULL AND a.pointer IS NOT NULL AND a.attempts < ? AND ((a.size <= ? AND (c.accepted OR ?)) OR a.wanted) ORDER BY a.id",
+             WHERE c.account_id = ? AND c.blocked = 0 AND a.bytes IS NULL AND a.pointer IS NOT NULL AND a.attempts < ? AND ((a.size <= ? AND (c.accepted OR ?)) OR a.wanted) ORDER BY a.id",
         )
         .bind(account)
         .bind(FETCH_ATTEMPTS)

@@ -28,6 +28,7 @@
 #include "gs_video.h"
 #include "gsignal_core.h"
 #include "key.h"
+#include "block.h"
 #include "start.h"
 #include "table.h"
 
@@ -204,6 +205,8 @@ typedef struct {
     const char *add_error;  // why the last one was not added, or NULL
     Uint64 to_sign_in;      // the frame of the click that opened the field, which is given the keyboard in the next: that click would take it away. 0 once it has it
     int64_t leaving;        // the account the user is asked about removing, 0 for none
+    block_question block;
+    blocked_list blocked;
     start_question start;
     int64_t started;        // the conversation it led to, opened in the frame after
     char sign_in[512];      // what is typed there, a secret key or an address with a password: wiped once used
@@ -313,6 +316,11 @@ static void notification_clicked(const char *tag) {
 // Works out which conversations the list shows: those with messages, and the open one. A person
 // the account knows but has exchanged nothing with is found by searching for their name.
 static void list_conversations(app *a) {
+    // (one that is gone, as when who it is with was blocked, is not left open)
+    bool here = false;
+    for (int i = 0; i < a->nconversations && !here; i++) here = a->conversations[i].id == a->open;
+    if (!here && a->open) a->told_typing = 0, a->open = a->viewing = 0, a->nmessages = a->nfiles = 0;
+    a->blocked.stale = true;
     a->nlisted = 0;
     for (int i = 0; i < a->nconversations; i++) {
         if (!a->conversations[i].last_ms && a->conversations[i].id != a->open) continue;
@@ -665,6 +673,7 @@ static void account_menu(app *a, gs_ui *ui, const gsc_account *ac, const char *i
             if (a->conversations[c].id == note) a->query[0] = 0, open_conversation(a, c, MESSAGES_FIRST), a->to_draft = true;
     }
     if (nostr && gs_ui_menu_item(ui, "New message", true)) start_ask(&a->start, ac->id), wake(NULL);
+    if (nostr && gs_ui_menu_item(ui, "Blocked people", true)) blocked_show(&a->blocked, ac->id), wake(NULL);
     if (!signal && gs_ui_menu_item(ui, "Remove account", true)) a->leaving = ac->id, wake(NULL);
     gs_ui_menu_end(ui);
 }
@@ -2259,8 +2268,8 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     for (int i = 0; i < a->nmessages && !m; i++)
         if (a->messages[i].id == a->menu) m = &a->messages[i];
     if (!a->menu_open || !m || !anchor.w) { a->menu_open = false; return; }
-    const char *lines[9];
-    int nlines = 0, take_back = -1, reply = -1, copy = -1, edit = -1, delete = -1, resend = -1, reveal = -1, change_again = -1, change_drop = -1;
+    const char *lines[10];
+    int nlines = 0, take_back = -1, reply = -1, copy = -1, edit = -1, delete = -1, resend = -1, reveal = -1, change_again = -1, change_drop = -1, block = -1;
     // A message that no one has received can only be sent again or thrown away.
     bool unsent = m->outgoing && m->status < GSC_SENT;
     // (on Nostr a message is not edited or deleted, and on IRC not reacted or replied to either)
@@ -2276,6 +2285,7 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
         if (!unsent && signal) lines[edit = nlines++] = "Edit";
         if (unsent || signal) lines[delete = nlines++] = unsent ? "Discard" : "Delete for everyone";
     }
+    else if (open_on(a, "nostr")) lines[block = nlines++] = "Block who wrote this";
     float cell = plain ? 0 : s->row + 4, width = plain ? 0 : cell * 6 + 8;
     for (int i = 0; i < nlines; i++) width = SDL_max(width, gs_ui_text_width(ui, lines[i], s->text_px) + 24);
     float height = (plain ? 4 : cell + 8) + nlines * s->row + 4;
@@ -2296,12 +2306,13 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     for (int i = 0; i < nlines; i++) {
         gs_rect at = gs_cut_top(&inner, s->row);
         if (gs_ui_hovered(ui, at)) gs_ui_fill(ui, at, s->border);
-        gs_ui_text(ui, gs_inset(at, 8), lines[i], s->text_px, i == delete ? s->warning : s->text, -1);
+        gs_ui_text(ui, gs_inset(at, 8), lines[i], s->text_px, i == delete || i == block ? s->warning : s->text, -1);
         if (!gs_ui_clicked(ui, at)) continue;
         chosen = true;
         if (i == take_back) gsc_react(a->core, m->id, "");
         if (i == delete) gsc_delete(a->core, m->id);
         if (i == resend) gsc_resend(a->core, m->id);
+        if (i == block) block_ask(&a->block, m);
         if (i == change_again || i == change_drop) gsc_changes_again(a->core, m->id, i == change_again);
         if (i == copy) SDL_SetClipboardText(body_of(a, m));
         if (i == reveal) a->revealed = a->revealed == m->id ? 0 : m->id, a->heights_width = 0;
@@ -2420,15 +2431,26 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         gs_ui_text(ui, bar, c->title, s->text_px, s->text, -1);
         // Someone who wrote unasked is told nothing until accepted, and the user is told so.
         if (c->request) {
-            gs_rect notice = gs_cut_top(&r, s->row + 12);
+            const char *said = open_on(a, "signal") ? "Not someone you have written to. Until you accept or reply, they are not told that you read this or are typing." : "Not someone you have written to. Accept or reply to keep this among your conversations.";
+            const gsc_message *theirs = NULL;
+            for (int i = a->nmessages - 1; i >= 0 && !theirs; i--)
+                if (!a->messages[i].outgoing && a->messages[i].kind == GSC_TEXT) theirs = &a->messages[i];
+            bool block = theirs && open_on(a, "nostr");
+            // (as high as its words need beside the buttons)
+            float words = gs_ui_text_height(ui, said, s->small_px, r.w - 12 - (block ? 2 : 1) * (84 + 8));
+            gs_rect notice = gs_cut_top(&r, SDL_max(s->row, words) + 12);
             gs_ui_fill(ui, notice, s->raised);
             notice = gs_inset(notice, 6);
-            if (gs_ui_button(ui, gs_cut_right(&notice, 84), "Accept")) gsc_accept(a->core, c->id);
+            gs_rect button = gs_cut_right(&notice, 84);
+            button.h = s->row;
+            if (gs_ui_button(ui, button, "Accept")) gsc_accept(a->core, c->id);
             gs_cut_right(&notice, 8);
-            gs_ui_clip(ui, &notice);
-            const char *said = open_on(a, "signal") ? "Not someone you have written to. Until you accept or reply, they are not told that you read this or are typing." : "Not someone you have written to. Accept or reply to keep this among your conversations.";
+            if (block) {
+                button.x = gs_cut_right(&notice, 84).x;
+                if (gs_ui_button(ui, button, "Block")) block_ask(&a->block, theirs), wake(NULL);
+                gs_cut_right(&notice, 8);
+            }
             gs_ui_text_wrapped(ui, notice, said, s->small_px, s->warning);
-            gs_ui_clip(ui, NULL);
         }
     }
     // (on IRC text alone is sent, so files pasted or dropped there are put aside)
@@ -2841,6 +2863,8 @@ static void frame(app *a, gs_ui *ui) {
         a->started = start_draw(&a->start, ui, a->core, a->conversations, a->nconversations, !a->held && !a->pressed);
     }
     if (a->leaving && !a->update_asked) leave_account(a, ui);
+    if (a->block.message && !a->update_asked) block_draw(&a->block, ui, a->core, a->area.w);
+    if (a->blocked.account && !a->update_asked) blocked_draw(&a->blocked, ui, a->core);
     // A test build asks once, on its first run, before it looks for any update.
     if (a->update_asked) {
         char question[700];

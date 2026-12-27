@@ -108,7 +108,8 @@ int64_t gsc_note_to_self(gsc_core *core, int64_t account);
 // The conversation of a Nostr account with the people in `keys`, their public keys (npub1..., or in
 // hex) with spaces or commas between, and those of the `nwith` conversations with one person in
 // `with`. It is made if there is none; more than one person make a group, which title names unless it
-// is "". Nobody is told until something is written. Returns 0 when nobody is named or something in
+// is "". Nobody is told until something is written, and those among them who were blocked are not any
+// more. Returns 0 when nobody is named or something in
 // keys is no key; else a GSC_EVENT_CONVERSATIONS follows.
 int64_t gsc_start(gsc_core *core, int64_t account, const int64_t *with, int nwith, const char *keys, const char *title);
 
@@ -153,6 +154,30 @@ void gsc_log(const char *text);
 // too, and so does accepting it on another of the account's devices. The account's other devices
 // are told when the account is online. A GSC_EVENT_CONVERSATIONS follows.
 void gsc_accept(gsc_core *core, int64_t conversation);
+
+// Blocks whoever wrote a message, on Nostr: what they write is dropped from then on, in groups too, and
+// their conversation, with any group they brought the account into that was not accepted, is no
+// longer listed. What they wrote is remembered, and a stranger who sends the same is blocked too,
+// at once and later. The account's block list, encrypted, is published for its other programs, and
+// blocks made there are taken from it. `report` is "" or what they are publicly reported for: "spam",
+// "malware", "impersonation", "illegal", "nudity", "profanity" or "other". Both wait for a connection.
+// A GSC_EVENT_CONVERSATIONS follows.
+void gsc_block(gsc_core *core, int64_t message, const char *report);
+
+// Someone blocked: `text` is the last thing they wrote, "" when nothing of it is here, and
+// `by_itself` says that they were blocked for repeating what another had written.
+typedef struct {
+    const char *key, *name, *text;
+    bool by_itself;
+} gsc_blocked_person;
+
+// Writes up to max of the people an account blocks to out, the newest first, and returns how many
+// there are. The strings stay valid until the next call.
+int gsc_blocked(gsc_core *core, int64_t account, gsc_blocked_person *out, int max);
+
+// Unblocks a person, by key: their conversations are listed again as they were, and they are not
+// blocked again for what they repeat. A GSC_EVENT_CONVERSATIONS follows.
+void gsc_unblock(gsc_core *core, int64_t account, const char *key);
 
 // Sets the disappearing timer of a conversation with one person, in seconds (0 turns it off): it
 // is sent to them, applies to what is sent after, and a line in the conversation says so. A

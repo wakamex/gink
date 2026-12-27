@@ -3,6 +3,7 @@
 mod db;
 mod irc;
 mod nostr;
+mod nostr_blocks;
 mod nostr_files;
 mod log;
 mod shared;
@@ -36,6 +37,7 @@ pub struct Core {
     attachment_strings: Vec<CString>,
     hit_strings: Vec<CString>,
     member_strings: Vec<CString>,
+    blocked_strings: Vec<CString>,
     face_strings: Vec<CString>,
     draft_strings: Vec<CString>,
     attachment_bytes: Vec<u8>,
@@ -72,6 +74,14 @@ pub struct GscConversation {
     admin: bool,
     unread_mentions: c_int,
     editable: bool,
+}
+
+#[repr(C)]
+pub struct GscBlocked {
+    key: *const c_char,
+    name: *const c_char,
+    text: *const c_char,
+    by_itself: bool,
 }
 
 #[repr(C)]
@@ -215,7 +225,7 @@ fn open(dir: &str, key: [u8; KEY_LEN], wake: Wake) -> Result<Core, String> {
     for account in accounts {
         start(&shared, &mut commands, account.id, &account.protocol, &account.device_name, &account.label);
     }
-    Ok(Core { shared, runtime, commands, account_strings: vec![], conversation_strings: vec![], message_strings: Default::default(), attachment_strings: vec![], hit_strings: vec![], member_strings: vec![], face_strings: vec![], draft_strings: vec![], attachment_bytes: vec![], avatar_bytes: vec![], event_text: CString::default(), event_code: vec![] })
+    Ok(Core { shared, runtime, commands, account_strings: vec![], conversation_strings: vec![], message_strings: Default::default(), attachment_strings: vec![], hit_strings: vec![], member_strings: vec![], blocked_strings: vec![], face_strings: vec![], draft_strings: vec![], attachment_bytes: vec![], avatar_bytes: vec![], event_text: CString::default(), event_code: vec![] })
 }
 
 /// # Safety
@@ -318,7 +328,8 @@ pub unsafe extern "C" fn gsc_start(core: *mut Core, account: i64, with: *const i
         nostr::start(db, account, &keys, &known, &title).await
     });
     let Some(conversation) = started else { return 0 };
-    core.shared.push(Event::Conversations);
+    // (somebody blocked is not any more)
+    blocks_changed(core, account);
     if let Some(commands) = core.commands.get(&account) {
         let _ = commands.send(Command::Accept { conversation });
     }
@@ -730,6 +741,58 @@ pub unsafe extern "C" fn gsc_members(core: *mut Core, conversation: i64, out: *m
     for (i, (key, name)) in all.iter().enumerate().take(max.max(0) as usize) {
         let member = GscMember { key: lend(&mut core.member_strings, key), name: lend(&mut core.member_strings, name) };
         unsafe { out.add(i).write(member) };
+    }
+    all.len() as c_int
+}
+
+/// # Safety
+/// `core` came from `gsc_open`, and `report` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_block(core: *mut Core, message: i64, report: *const c_char) {
+    let core = unsafe { &mut *core };
+    let report = unsafe { CStr::from_ptr(report) }.to_string_lossy();
+    let db = &core.shared.db;
+    let blocked = core.runtime.block_on(async {
+        let target = db.message(message).await.ok()?.filter(|m| !m.sender.is_empty())?;
+        nostr_blocks::block(db, target.account, &target.sender).await.ok()?;
+        if nostr_blocks::REPORTS.contains(&&*report) {
+            db.set_report(target.account, &target.sender, &report).await.ok()?;
+        }
+        Some(target.account)
+    });
+    if let Some(account) = blocked {
+        blocks_changed(core, account);
+    }
+}
+
+fn blocks_changed(core: &Core, account: i64) {
+    core.shared.push(Event::Conversations);
+    if let Some(commands) = core.commands.get(&account) {
+        let _ = commands.send(Command::Blocks);
+    }
+}
+
+/// # Safety
+/// `core` came from `gsc_open`, and `key` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_unblock(core: *mut Core, account: i64, key: *const c_char) {
+    let core = unsafe { &mut *core };
+    let key = unsafe { CStr::from_ptr(key) }.to_string_lossy().into_owned();
+    if core.runtime.block_on(core.shared.db.unblock(account, &key)).is_ok() {
+        blocks_changed(core, account);
+    }
+}
+
+/// # Safety
+/// `core` came from `gsc_open` and `out` has room for `max` people.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_blocked(core: *mut Core, account: i64, out: *mut GscBlocked, max: c_int) -> c_int {
+    let core = unsafe { &mut *core };
+    let all = core.runtime.block_on(core.shared.db.blocked(account)).unwrap_or_default();
+    core.blocked_strings.clear();
+    for (i, person) in all.iter().enumerate().take(max.max(0) as usize) {
+        let [key, name, text] = [&person.key, &person.name, &person.text].map(|s| lend(&mut core.blocked_strings, s));
+        unsafe { out.add(i).write(GscBlocked { key, name, text, by_itself: person.by_itself }) };
     }
     all.len() as c_int
 }
