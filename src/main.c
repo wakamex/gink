@@ -2404,7 +2404,7 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     char said[64] = "", when[16];
     if (stacked(a, (int)(m - a->messages))) {
         clock_text(m->sent_ms, when, sizeof when);
-        snprintf(said, sizeof said, "%s%s%s%s", when, m->outgoing ? "  " : "", m->outgoing ? message_status(m) : "", m->edited ? "  edited" : "");
+        snprintf(said, sizeof said, "%s%s%s%s%s", when, m->outgoing ? "  " : "", m->outgoing ? message_status(m) : "", m->edited ? "  edited" : "", m->changing ? "  change waiting" : "");
         width = SDL_max(width, gs_ui_text_width(ui, said, s->small_px) + 24);
     }
     float over = said[0] ? gs_ui_line_height(ui, s->small_px) + 6 : 0;
