@@ -23,7 +23,7 @@ The question: when a person sends several messages in a row, under what rules do
 
 ## Rule gink follows
 
-With "Compact on" (`compact 1` in the settings file), a message stands as a line under the one before, with no name, picture or time over it, when both are text from the same person, the same day, less than 5 minutes apart, with no unread marker between and no reactions under the first (`stacked` in `src/main.c`). Unlike Signal Desktop, a message still sending, edited or with a change waiting is joined too, since those states change after it is drawn and the line would jump; the state is written at the line's top right instead, where its time and menu show while the pointer is on it. The chat log layout keeps its columns either way.
+With "Compact on" (`compact 1` in the settings file), a message stands as a line under the one before, with no name, picture or time over it, when both are text from the same person, the same day, less than 5 minutes apart, with no unread marker between and no reactions under the first (`stacked` in `src/main.c`). Unlike Signal Desktop, a message still sending, edited or with a change waiting is joined too, since those states change after it is drawn and the line would jump; the state is written after the end of its text where there is room. One that could not be sent is not joined, so that its own line says so. A joined message's text is as wide as the first's: its menu's dots show at the end of the text while the pointer is on it, and the menu gives its time and state. The chat log layout keeps its columns either way.
 
 ## Sources
 

@@ -1291,7 +1291,8 @@ static int day_of(int64_t ms);
 
 // Whether, with compact turns, message i stands as a line under the one before: both text from the
 // same person, the same day, less than STACK_WITHIN apart, with no marker of unread messages between
-// and no reactions under the first. Whether it is sent, edited or changing does not count: those
+// and no reactions under the first. One that could not be sent, or whose change could not, has its
+// own line over it to say so. Whether it is still being sent, edited or changing does not count: those
 // change after it is drawn, and a line that moved as they did would jump. (Others' rules, in research/message-grouping.md, agree
 // on the sender and the day and mostly on five minutes.)
 static bool stacked(const app *a, int i) {
@@ -1299,6 +1300,7 @@ static bool stacked(const app *a, int i) {
     const gsc_message *m = &a->messages[i], *before = &a->messages[i - 1];
     if (m->kind != GSC_TEXT || before->kind != GSC_TEXT || m->outgoing != before->outgoing || strcmp(m->sender, before->sender)) return false;
     if (m->sent_ms < before->sent_ms || m->sent_ms - before->sent_ms >= STACK_WITHIN || m->id == a->unread_from || before->reactions[0]) return false;
+    if ((m->outgoing && m->status <= GSC_NOT_SENT) || m->changing == 2) return false;
     return day_of(m->sent_ms) == day_of(before->sent_ms);
 }
 
@@ -1538,16 +1540,29 @@ static int text_spans(const app *a, gs_ui *ui, const gsc_message *m, const char 
     return n;
 }
 
-// The room kept at the right of a joined line for its time, or what it says of its sending, and its
-// menu's dots: its text keeps clear of them, the window's background being see-through.
-static float stack_margin(gs_ui *ui) { return gs_ui_text_width(ui, "00:00:00", gs_ui_style_of(ui)->small_px) + 12 + MENU_W; }
+// The room kept at the right of a joined message that is files alone, for what it says of its sending
+// and its menu's dots, which would else stand on the files' buttons.
+static float stack_margin(gs_ui *ui) { return gs_ui_text_width(ui, "sending", gs_ui_style_of(ui)->small_px) + 12 + MENU_W; }
+
+// The room between the end of a message's text and the right edge; none is counted on beside a table
+// or styled text, whose lines end elsewhere than the plain font's.
+static float room_after(const app *a, gs_ui *ui, const gsc_message *m, float width) {
+    const char *body = body_of(a, m);
+    if (m->styles[0] || table_in(body)) return 0;
+    float scale = gs_ui_scale(ui);
+    gs_wrap *wrap = gs_fontset_wrap(a->fonts[a->font], gs_ui_style_of(ui)->text_px * scale, body, width * scale);
+    if (!wrap) return 0;
+    gs_wrap_line last = wrap->lines[wrap->count - 1];
+    gs_wrap_free(wrap);
+    return last.rtl ? 0 : width - last.width / scale;
+}
 
 static float message_height(const app *a, gs_ui *ui, const gsc_message *m, float width) {
     const gs_ui_style *s = gs_ui_style_of(ui);
     float line = gs_ui_line_height(ui, s->small_px);
     if (m->kind == GSC_UNDECRYPTABLE) return SDL_max(s->row, gs_ui_text_height(ui, m->text, s->text_px, width - RESET_W - 8)) + ROW_GAP;
     if (m->kind != GSC_TEXT) return gs_ui_text_height(ui, shown_text(m), s->text_px, width) + ROW_GAP;
-    float inner = text_width(a, ui, width) - (stacked(a, (int)(m - a->messages)) ? stack_margin(ui) : 0), text = 0;
+    float inner = text_width(a, ui, width) - (!m->text[0] && stacked(a, (int)(m - a->messages)) ? stack_margin(ui) : 0), text = 0;
     // (a text's height is kept by what it depends on: a message that arrives, or a receipt, has
     // every message held measured again, and wrapping them all again took most of a frame)
     static struct { Uint64 key; float height; } kept[4096];
@@ -2158,6 +2173,12 @@ static void files_rows(app *a, gs_ui *ui, const gsc_message *m, gs_rect *row) {
     }
 }
 
+// How far a message of the account's own has got, in words.
+static const char *message_status(const gsc_message *m) {
+    static const char *const statuses[] = { "held: safety number changed", "not sent", "sending", "sent", "delivered", "read" };
+    return statuses[m->status - GSC_HELD];
+}
+
 // `unnamed` stands for a sender the core has no name for. Says whether the user asked, on a notice
 // of a message that could not be decrypted, for a new session, or for a message's menu, which
 // hangs from *anchor.
@@ -2177,11 +2198,11 @@ static row_asked message_row(app *a, gs_ui *ui, const gsc_message *m, gs_rect ro
     const char *name = m->outgoing ? "me" : m->sender[0] ? m->sender : unnamed;
     SDL_FColor colour = a->turns == TURNS_PLAIN ? (m->outgoing ? s->accent : s->muted) : person_colour(ui, m);
     // (a message not yet sent says so in place of how far it has got, and one given up says it in the warning colour)
-    static const char *const statuses[] = { "held: safety number changed", "not sent", "sending", "sent", "delivered", "read" };
-    const char *status = statuses[m->status - GSC_HELD];
+    const char *status = message_status(m);
     SDL_FColor status_colour = m->status <= GSC_NOT_SENT ? s->warning : s->muted;
     char when[16];
     clock_text(m->sent_ms, when, sizeof when);
+    bool dots = false, covered = false;  // a joined line's menu has its dots shown, and over its text
     if (a->turns == TURNS_COLUMNS) {
         // The time and the name stand in columns beside the first line of the text, the name against
         // the text; the menu's dots are at the far end of that line.
@@ -2199,23 +2220,25 @@ static row_asked message_row(app *a, gs_ui *ui, const gsc_message *m, gs_rect ro
         gs_ui_text(ui, *anchor, "...", s->small_px, gs_ui_hovered(ui, *anchor) ? s->accent : s->muted, 0);
     } else {
         if (a->turns == TURNS_BARS) gs_ui_fill(ui, gs_cut_left(&row, BAR_W), colour), gs_cut_left(&row, BAR_GAP);
-        // A line under the same person's message before it has no name over it. At its top right,
-        // over the text, it says while it matters that it is not yet sent, was edited or has a
-        // change waiting, and shows its time and its menu's dots while the pointer is on it.
+        // A line under the same person's message before it has no name over it, and its text is as
+        // wide as theirs. Beside the end of the text, where there is room, it says while it matters
+        // that it is not yet sent, was edited or has a change waiting. Its menu, which gives its
+        // time, has its dots there while the pointer is on it, over the text where there is no room.
         if (stacked(a, (int)(m - a->messages))) {
-            // (in a margin of its own beside the text: a short word for its sending, its time while
-            // the pointer is on it, and its menu's dots)
-            const char *note = m->outgoing && m->status == GSC_HELD ? "held" : m->outgoing && m->status < GSC_SENT ? status : m->changing ? (m->changing == 2 ? "not sent" : "waiting") : m->edited ? "edited" : NULL;
-            SDL_FColor note_colour = m->outgoing && m->status < GSC_SENT ? status_colour : m->changing == 2 ? s->warning : s->muted;
-            bool over = gs_ui_hovered(ui, row) || (a->menu_open && a->menu == m->id);
-            gs_rect margin = gs_cut_right(&row, stack_margin(ui));
-            margin.h = line;
-            *anchor = gs_cut_right(&margin, MENU_W);
-            gs_cut_left(&margin, 12);
-            if (over) {
-                gs_ui_text(ui, margin, when, s->small_px, s->muted, -1);
-                gs_ui_text(ui, *anchor, "...", s->small_px, gs_ui_hovered(ui, *anchor) ? s->accent : s->muted, 0);
-            } else if (note) gs_ui_text(ui, margin, note, s->small_px, note_colour, -1);
+            const char *note = m->outgoing && m->status < GSC_SENT ? status : m->changing ? "waiting" : m->edited ? "edited" : NULL;
+            dots = (gs_ui_hovered(ui, row) && !a->held) || (a->menu_open && a->menu == m->id);
+            float high = gs_ui_line_height(ui, s->text_px), room = 0;
+            gs_rect end;
+            if (m->text[0]) {
+                end = (gs_rect){ row.x, row.y + row.h - reactions_height(ui, m, row.w) - high, row.w, high };
+                if (note || dots) room = room_after(a, ui, m, row.w);
+                // (of a long message whose end is out of view, the end of the last line that is not)
+                float lowest = SDL_max(row.y, a->within.y + a->within.h - high);
+                if (end.y > lowest) end.y = lowest, room = 0;
+            } else end = gs_cut_right(&row, stack_margin(ui)), end.h = high, room = end.w;  // (files have buttons at their right end)
+            *anchor = gs_cut_right(&end, MENU_W);
+            covered = room < MENU_W + 4;
+            if (note && room >= MENU_W + gs_ui_text_width(ui, note, s->small_px) + 12) gs_ui_text(ui, end, note, s->small_px, s->muted, 1);
             goto body;
         }
         gs_rect head = gs_cut_top(&row, line);
@@ -2264,6 +2287,8 @@ body:
         if (gs_ui_hovered(ui, given)) a->reacted = m->reacted, a->reacted_at = given;
     }
     files_rows(a, ui, m, &row);
+    // (a press on dots that stand over the text is not the text's)
+    if (dots && covered && gs_ui_hovered(ui, *anchor)) gs_ui_disable(ui, true, false);
     // The text can be selected in with the pointer, and a drag may run on across the texts of other
     // messages; a web address in it is a link that opens in the browser.
     if (m->text[0]) {
@@ -2298,6 +2323,10 @@ body:
             SDL_OpenURL(address);
         }
     }
+    gs_ui_disable(ui, a->menu_open || a->timer_open || a->members_open, false);
+    if (stacked(a, (int)(m - a->messages)) && !dots) return ROW_NOTHING;
+    if (dots && covered) gs_ui_fill(ui, *anchor, s->raised);
+    if (dots) gs_ui_text(ui, *anchor, "...", s->small_px, gs_ui_hovered(ui, *anchor) ? s->accent : s->muted, 0);
     return gs_ui_clicked(ui, *anchor) ? ROW_MENU : ROW_NOTHING;
 }
 
@@ -2332,12 +2361,21 @@ static void message_menu(app *a, gs_ui *ui, gs_rect anchor, gs_rect list, const 
     else if (open_on(a, "nostr")) lines[block = nlines++] = "Block who wrote this";
     float cell = plain ? 0 : s->row + 4, width = plain ? 0 : cell * 6 + 8;
     for (int i = 0; i < nlines; i++) width = SDL_max(width, gs_ui_text_width(ui, lines[i], s->text_px) + 24);
-    float height = (plain ? 4 : cell + 8) + nlines * s->row + 4;
+    // A joined line's time, which it does not have over it, stands at the top, with how far it has got.
+    char said[64] = "", when[16];
+    if (stacked(a, (int)(m - a->messages))) {
+        clock_text(m->sent_ms, when, sizeof when);
+        snprintf(said, sizeof said, "%s%s%s%s", when, m->outgoing ? "  " : "", m->outgoing ? message_status(m) : "", m->edited ? "  edited" : "");
+        width = SDL_max(width, gs_ui_text_width(ui, said, s->small_px) + 24);
+    }
+    float over = said[0] ? gs_ui_line_height(ui, s->small_px) + 6 : 0;
+    float height = over + (plain ? 4 : cell + 8) + nlines * s->row + 4;
     gs_rect menu = { anchor.x + anchor.w - width, anchor.y + anchor.h + 2, width, height };
     if (menu.y + menu.h > list.y + list.h) menu.y = SDL_max(list.y, anchor.y - 2 - height);
     bool chosen = gs_ui_key(ui, SDLK_ESCAPE, 0) || (gs_ui_clicked(ui, a->area) && !gs_ui_hovered(ui, menu));
     gs_ui_fill(ui, menu, s->panel), gs_ui_frame(ui, menu, s->border);
-    gs_rect inner = gs_inset(menu, 4), top = gs_cut_top(&inner, cell);
+    gs_rect inner = gs_inset(menu, 4), first = gs_cut_top(&inner, over), top = gs_cut_top(&inner, cell);
+    if (said[0]) gs_ui_text(ui, (gs_rect){ first.x + 8, first.y, first.w - 16, first.h }, said, s->small_px, s->muted, -1);
     for (int i = 0; i < 6 && !plain; i++) {
         gs_rect at = gs_cut_left(&top, cell);
         bool mine = !strcmp(m->reaction, emoji[i]);
