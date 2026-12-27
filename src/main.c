@@ -91,6 +91,7 @@ typedef struct {
     bool controls;          // a row under the status bar shows the rest of the choices and the figures for judging them
     int turns;              // how one person's messages are told from the next's: one of the TURNS_ ways below
     bool compact;           // a message soon after the same person's last is a line under it, with no name over it
+    bool rules;             // and a thin line across parts the two
     bool hardware_video;    // videos are decoded by the graphics card where that can be had
     bool start_at_login;    // the system starts the program, hidden, when the user signs in (Windows only so far)
     char video_path[24];    // how the last video drawn was decoded, as gesso names it
@@ -500,7 +501,7 @@ static void apply_settings(app *a, gs_ui *ui, bool keep) {
     a->heights_width = 0;
     if (!keep) return;
     char text[360];
-    int n = snprintf(text, sizeof text, "square_pictures %d\nfont %d\nfont_size %d\nline_extra %d\nsoft %d\ncontrols %d\nhardware_video %d\nturns %d\nlist_width %d\nstart_at_login %d\nreport_use %d\ncompact %d\n", a->square_pictures, a->font, (int)a->font_size, (int)a->line_extra, a->soft, a->controls, a->hardware_video, a->turns, (int)a->list_w, a->start_at_login, a->report_use, a->compact);
+    int n = snprintf(text, sizeof text, "square_pictures %d\nfont %d\nfont_size %d\nline_extra %d\nsoft %d\ncontrols %d\nhardware_video %d\nturns %d\nlist_width %d\nstart_at_login %d\nreport_use %d\ncompact %d\nrules %d\n", a->square_pictures, a->font, (int)a->font_size, (int)a->line_extra, a->soft, a->controls, a->hardware_video, a->turns, (int)a->list_w, a->start_at_login, a->report_use, a->compact, a->rules);
     SDL_SaveFile(a->settings_path, text, n);
 }
 
@@ -553,6 +554,8 @@ static bool settings_menu(app *a, gs_ui *ui, gs_rect anchor) {
     // coloured names (the other ways of marking turns are chosen in the settings file alone).
     if ((a->turns == TURNS_NAMES || a->turns == TURNS_BARS) && gs_ui_menu_item(ui, a->turns == TURNS_BARS ? "Bars: on" : "Bars: off", true))
         a->turns = a->turns == TURNS_BARS ? TURNS_NAMES : TURNS_BARS, changed = true;
+    // Whether a thin line across parts messages that stand under one name, with the bars or without.
+    if (a->compact && a->turns != TURNS_COLUMNS && gs_ui_menu_item(ui, a->rules ? "Lines: on" : "Lines: off", true)) a->rules = !a->rules, changed = true;
     // (a test build that updates itself says which it is, as the title does)
     if (a->updating && gs_ui_menu_item(ui, updates, true)) a->update_on = !a->update_on, set_update_consent(a->update_path, a->update_on), gsc_update_enable(a->update_on);
     if (gs_ui_menu_item(ui, "Add account", true)) open_adding(a, ui, !a->adding);
@@ -1241,6 +1244,7 @@ static void conversation_list(app *a, gs_ui *ui, gs_rect r) {
 // the width, and the reactions it was given; a notice of the core's own is its text alone.
 #define ROW_GAP 10
 #define STACK_GAP 2          // between a message and the next, when that one stands under it as a line
+#define RULE_GAP 5           // the same with a thin line between the two
 #define STACK_WITHIN (5 * 60 * 1000)  // how soon after the same person's last a message joins it, in ms
 
 static int day_of(int64_t ms);
@@ -1259,7 +1263,7 @@ static bool stacked(const app *a, int i) {
 }
 
 // The room under message i: less when the next stands under it as a line.
-static float gap_below(const app *a, int i) { return stacked(a, i + 1) ? STACK_GAP : ROW_GAP; }
+static float gap_below(const app *a, int i) { return !stacked(a, i + 1) ? ROW_GAP : a->rules ? RULE_GAP : STACK_GAP; }
 #define RESET_W 130
 #define MENU_W 28
 // A message's text as it is shown: with what its sender hid covered, until the user asks to see it.
@@ -2618,6 +2622,8 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         float above = day + turn_gap(a, i), below = a->turns == TURNS_COLUMNS ? 4 : gap_below(a, i);
         row_asked asked = message_row(a, ui, &a->messages[i], (gs_rect){ r.x, y + above, r.w, a->heights[i] - unread - above - below }, unnamed, &anchor);
         y -= unread;
+        // The line that parts a message from the one stacked under it, as wide as the text and the bar.
+        if (a->rules && stacked(a, i + 1)) gs_ui_fill(ui, (gs_rect){ r.x, y + a->heights[i] - (RULE_GAP + 1) / 2, r.w, 1 }, s->border);
         if (asked == ROW_RESET) gsc_reset_session(a->core, a->open);
         if (asked == ROW_MENU && !a->menu_open) a->menu = a->messages[i].id, opened = true;
         if (a->messages[i].id == a->menu) menu_at = anchor;
@@ -3202,6 +3208,7 @@ int main(int argc, char **argv) {
     a.turns = turns ? SDL_clamp(SDL_atoi(turns + 6), 0, TURNS_WAYS - 1) : TURNS_NAMES;
     a.start_at_login = !(settings && strstr(settings, "start_at_login 0"));  // (unless the user said not to)
     a.compact = settings && strstr(settings, "compact 1");
+    a.rules = settings && strstr(settings, "rules 1");
     a.report_use = !(settings && strstr(settings, "report_use 0"));
     gsc_report_use(a.report_use);
     const char *list_width = settings ? strstr(settings, "list_width ") : NULL;
