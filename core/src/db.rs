@@ -291,6 +291,13 @@ CREATE TABLE spam (
 ",
     // When the user closed a conversation, which takes it off the list; 0 while it is open.
     "ALTER TABLE conversations ADD COLUMN closed_ms INTEGER NOT NULL DEFAULT 0;",
+    // The list of conversations is read each time a message comes. With these its counts of unread messages
+    // do not go through every message there is, and when a picture was fetched is known without reading
+    // the picture, which lies before that in its row.
+    "
+CREATE INDEX messages_unread ON messages (conversation_id, mentions_me, read_ms, outgoing) WHERE outgoing = 0 AND read_ms IS NULL;
+CREATE UNIQUE INDEX pictures_held ON pictures (account_id, key, fetched_ms) WHERE bytes IS NOT NULL;
+",
 ];
 
 /// Someone an account blocks.
@@ -706,7 +713,7 @@ impl Db {
             "SELECT c.id, c.account_id, c.key, c.kind, c.title, COALESCE(m.sent_ms, 0),
                     COALESCE(NULLIF(m.text, ''), (SELECT 'Attachment' FROM attachments WHERE message_id = m.id LIMIT 1), ''),
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id AND outgoing = 0 AND read_ms IS NULL), c.muted,
-                    COALESCE((SELECT fetched_ms FROM pictures WHERE account_id = c.account_id AND key = c.key AND bytes IS NOT NULL), 0),
+                    COALESCE((SELECT fetched_ms FROM pictures INDEXED BY pictures_held WHERE account_id = c.account_id AND key = c.key AND bytes IS NOT NULL), 0),
                     COALESCE(c.colour, (SELECT colour FROM people WHERE c.kind = 0 AND account_id = c.account_id AND key = c.key), -1),
                     c.accepted = 0,
                     CASE WHEN c.kind = 1 AND m.outgoing = 0 AND m.kind = 0 THEN COALESCE(NULLIF((SELECT name FROM people WHERE account_id = c.account_id AND key = m.sender), ''), 'Someone') WHEN c.kind = 1 AND m.outgoing = 1 THEN 'me' ELSE '' END,
@@ -754,11 +761,11 @@ impl Db {
     pub async fn faces(&self, conversation: i64, since_ms: i64, max: i64) -> sqlx::Result<Vec<(String, String, i64, i64)>> {
         let rows = sqlx::query(
             "SELECT m.key, COALESCE(p.name, ''), COALESCE(p.colour, -1),
-                    COALESCE((SELECT fetched_ms FROM pictures WHERE account_id = c.account_id AND key = m.key AND bytes IS NOT NULL), 0)
+                    COALESCE((SELECT fetched_ms FROM pictures INDEXED BY pictures_held WHERE account_id = c.account_id AND key = m.key AND bytes IS NOT NULL), 0)
              FROM members m JOIN conversations c ON c.id = m.conversation_id
              LEFT JOIN people p ON p.account_id = c.account_id AND p.key = m.key
              WHERE m.conversation_id = ?1
-             ORDER BY (SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND sent_ms > ?2 AND sender = m.key AND outgoing = 0) DESC, m.key
+             ORDER BY (SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND sent_ms > ?2 AND sender = m.key) DESC, m.key
              LIMIT ?3",
         )
         .bind(conversation)
@@ -1173,7 +1180,7 @@ impl Db {
                     COALESCE((SELECT emoji FROM reactions WHERE message_id = m.id AND sender = ''), ''),
                     (SELECT COUNT(*) FROM attachments WHERE message_id = m.id),
                     CASE WHEN m.outgoing THEN -1 ELSE COALESCE(p.colour, -1) END,
-                    COALESCE((SELECT fetched_ms FROM pictures WHERE account_id = c.account_id AND key = m.sender AND bytes IS NOT NULL), 0),
+                    COALESCE((SELECT fetched_ms FROM pictures INDEXED BY pictures_held WHERE account_id = c.account_id AND key = m.sender AND bytes IS NOT NULL), 0),
                     COALESCE((SELECT group_concat(emoji || ' ' || who, '   ')
                               FROM (SELECT r.emoji emoji, group_concat(CASE WHEN r.sender = '' THEN 'me' ELSE COALESCE(NULLIF(rp.name, ''), 'someone') END, ', ') who
                                     FROM reactions r LEFT JOIN people rp ON rp.account_id = c.account_id AND rp.key = r.sender

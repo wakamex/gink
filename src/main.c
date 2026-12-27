@@ -67,6 +67,9 @@ enum {
 #define FETCHED_UNASKED (32 << 20)  // the size up to which the core fetches a file by itself
 #define IMAGE_MAX 320.0f    // the longest side an image is shown at, in points
 
+// The members of a group, by its id, whose faces make its picture.
+typedef struct { int64_t id; int n; struct { char key[80], name[64]; int person; int64_t picture_ms; } face[FACES]; } held_faces;
+
 // A file that came with one of the messages held.
 typedef struct {
     int64_t message, id;
@@ -194,7 +197,9 @@ typedef struct {
     Uint64 down_since[MAX_ACCOUNTS];  // when each account was last seen not online, 0 while it is
     gsc_conversation conversations[MAX_CONVERSATIONS];
     // For each group without a picture of its own, the members its picture is made of instead.
-    struct { int n; struct { char key[80], name[64]; int person; int64_t picture_ms; } face[FACES]; } faces[MAX_CONVERSATIONS];
+    held_faces faces[MAX_CONVERSATIONS];
+    int nfaces;             // how many conversations those were read for
+    bool faces_stale;       // they are to be read again
     gsc_message messages[MAX_MESSAGES];
     float heights[MAX_MESSAGES];
     float heights_width;    // the width the heights were measured at; 0 when the messages changed since
@@ -333,11 +338,19 @@ static void list_conversations(app *a) {
     }
 }
 
-// Reads, for each group without a picture of its own, the members whose faces make one.
+// Reads, for each group without a picture of its own, the members whose faces make one. Those read
+// before are kept until the core says that conversations or people changed: a message moves its
+// conversation up the list, and does not change whose faces there are.
 static void read_faces(app *a) {
+    static held_faces held[MAX_CONVERSATIONS];
+    int nheld = a->faces_stale ? 0 : a->nfaces;
+    memcpy(held, a->faces, (size_t)nheld * sizeof held[0]);
     for (int i = 0; i < a->nconversations; i++) {
         const gsc_conversation *c = &a->conversations[i];
-        a->faces[i].n = 0;
+        int before = 0;
+        while (before < nheld && held[before].id != c->id) before++;
+        if (before < nheld) { a->faces[i] = held[before]; continue; }
+        a->faces[i].id = c->id, a->faces[i].n = 0;
         if (c->kind != GSC_GROUP || c->avatar_ms) continue;
         gsc_face got[FACES];
         int n = SDL_min(gsc_faces(a->core, c->id, got, FACES), FACES);
@@ -348,6 +361,7 @@ static void read_faces(app *a) {
         }
         a->faces[i].n = n;
     }
+    a->nfaces = a->nconversations, a->faces_stale = false;
 }
 
 // Reads the conversations again. One that has more unread messages than before gets a notification,
@@ -425,7 +439,7 @@ static bool drain_events(app *a) {
     while (gsc_event_next(a->core, &e)) {
         came |= e.type == GSC_EVENT_MESSAGE;
         if (e.type == GSC_EVENT_ACCOUNT) accounts = true;
-        else if (e.type == GSC_EVENT_CONVERSATIONS) conversations = messages = true;  // (a picture may have changed, of someone in the open conversation too)
+        else if (e.type == GSC_EVENT_CONVERSATIONS) conversations = messages = a->faces_stale = true;  // (a picture may have changed, of someone in the open conversation too)
         else if (e.type == GSC_EVENT_LISTED) conversations = true;
         else if (e.type == GSC_EVENT_MESSAGE_CHANGED || (e.type == GSC_EVENT_MESSAGE && e.message)) {
             // (one message: it alone is read, unless the whole conversation is to be read anyway)
