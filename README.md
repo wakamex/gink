@@ -83,6 +83,8 @@ zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-windows-gnu -p zig-out/windows
 zig build -Doptimize=ReleaseSmall -Dstrip=false -p zig-out/release-symbols # with symbols, for reading a crash
 ```
 
+gink keeps a log, `gsignal.log`, beside its data. A frame that takes 50 ms or more is written there with what each step of it took. With a line `debug_port 6101` in `settings.txt`, read when it starts, gink also answers questions about this on that TCP port of its own machine: `stats`, `slow`, `watch SECONDS` and `bench`, which times what a new message costs. The answers are times and counts, never a name or a message. `tools/windows-trace` asks from another machine, over SSH.
+
 An Android build is at an early stage: `tools/android-apk` builds it for phones (arm64-v8a) and the emulator (x86_64) and packs `zig-out/android/gink.apk`, signed with the [Android SDK](https://developer.android.com/studio)'s debug key. It needs the SDK, with its build tools, a platform and the Native Development Kit (NDK), named by `ANDROID_HOME`, and Rust's `aarch64-linux-android` and `x86_64-linux-android` targets.
 
 The first run shows a code to scan with the phone, under Signal's settings for linked devices. The program keeps its data, encrypted, in the user's application data folder; `--data DIR` names another.

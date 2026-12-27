@@ -9,6 +9,7 @@ mod log;
 mod shared;
 mod signal;
 mod strip;
+mod trace;
 mod update;
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -606,6 +607,34 @@ pub unsafe extern "C" fn gsc_log_start(dir: *const c_char) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn gsc_log(text: *const c_char) {
     log::line(&unsafe { CStr::from_ptr(text) }.to_string_lossy());
+}
+
+/// # Safety
+/// `steps` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_frame(ms: f64, steps: *const c_char, arrived: bool) {
+    trace::frame(ms, &unsafe { CStr::from_ptr(steps) }.to_string_lossy(), arrived);
+}
+
+/// # Safety
+/// `core` came from `gsc_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_debug_port(core: *mut Core, port: c_int) {
+    if let Ok(port @ 1..) = u16::try_from(port) {
+        trace::serve(unsafe { &*core }.shared.clone(), port);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn gsc_bench_wanted() -> bool {
+    trace::bench_wanted()
+}
+
+/// # Safety
+/// `said` is NUL-terminated UTF-8.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_bench_done(said: *const c_char) {
+    trace::bench_done(&unsafe { CStr::from_ptr(said) }.to_string_lossy());
 }
 
 /// # Safety

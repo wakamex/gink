@@ -1,0 +1,7 @@
+#!/bin/sh
+# Asks the gink that runs on a Windows machine where its time goes, over its debug port:
+#   tools/windows-trace [stats | slow | watch SECONDS | bench]
+# The port answers on that machine alone, so SSH carries the question there. It is open when the
+# settings file has a line `debug_port 6101`, read when gink starts. HOST and PORT name others.
+set -eu
+printf '%s\n' "${*:-help}" | ssh -o BatchMode=yes -W "127.0.0.1:${PORT:-6101}" "${HOST:-windows}" 2>/dev/null

@@ -1,7 +1,7 @@
 //! A log of what went wrong, kept beside the databases as gsignal.log: the account's changes of
 //! state and their errors, the warnings and errors of the libraries beneath, a panic's last words,
 //! and what the app adds. It is for explaining afterwards what happened on a machine nobody was
-//! watching. It holds no message text; a line is cut at 400 characters, and the file starts again
+//! watching. It holds no message text and no key; a line is cut at 400 characters, and the file starts again
 //! when it passes a megabyte, with the one before kept as gsignal.log.1.
 
 use std::fmt::Write as _;
@@ -19,6 +19,9 @@ pub fn start(dir: &Path) {
     if FILE.set(Mutex::new(dir.join("gsignal.log"))).is_err() {
         return;
     }
+    for old in ["gsignal.log", "gsignal.log.1"] {
+        forget_keys(&dir.join(old));
+    }
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |panic| {
         line(&format!("PANIC {panic}"));
@@ -28,8 +31,28 @@ pub fn start(dir: &Path) {
     line(&format!("started, build {}", crate::update::build()));
 }
 
+/// Where a text holds the statement that opens a database with its key, which the database's library
+/// reports like any other when it is slow.
+fn key_in(text: &str) -> Option<usize> {
+    text.to_ascii_lowercase().find("pragma key")
+}
+
+/// Takes the lines with a key out of a log that an earlier build wrote.
+fn forget_keys(path: &Path) {
+    let Ok(text) = std::fs::read(path).map(|bytes| String::from_utf8_lossy(&bytes).into_owned()) else { return };
+    if key_in(&text).is_none() {
+        return;
+    }
+    let kept: String = text.split_inclusive('\n').filter(|line| key_in(line).is_none()).collect();
+    let new = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&new, kept).and_then(|()| std::fs::rename(&new, path)).is_err() {
+        let _ = std::fs::remove_file(&new);
+    }
+}
+
 /// Adds a line, with the time in UTC before it.
 pub fn line(text: &str) {
+    let text = &key_in(text).map_or_else(|| text.to_owned(), |at| format!("{}(the key, left out)", &text[..at]));
     let Some(file) = FILE.get() else { return };
     let path = file.lock().unwrap_or_else(|e| e.into_inner());
     if std::fs::metadata(&*path).is_ok_and(|m| m.len() > FULL) {
@@ -79,6 +102,10 @@ impl tracing::Subscriber for Warnings {
         struct Fields(String);
         impl tracing::field::Visit for Fields {
             fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                // (a statement is told by its summary, and its whole text would crowd out how long it took)
+                if field.name() == "db.statement" {
+                    return;
+                }
                 let _ = if field.name() == "message" { write!(self.0, "{value:?}") } else { write!(self.0, " {}={value:?}", field.name()) };
             }
         }
@@ -90,6 +117,20 @@ impl tracing::Subscriber for Warnings {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_is_neither_written_nor_left_in_an_older_log() {
+        let dir = std::env::temp_dir().join(format!("gsignal-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("gsignal.log");
+        std::fs::write(&path, "one\nWARN sqlx::query: slow summary=\"PRAGMA key = \\\"x'00ff'\"\ntwo\n").unwrap();
+        super::forget_keys(&path);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(super::key_in("slow: PRAGMA key = x"), Some(6));
+        assert_eq!(super::key_in("slow: SELECT key FROM people"), None);
+    }
+
     #[test]
     fn the_time_is_written_as_a_date() {
         // (the stamp is of now; its shape and a year in this century are what can be checked)

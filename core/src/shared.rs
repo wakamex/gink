@@ -100,6 +100,9 @@ pub struct Shared {
 
 impl Shared {
     pub fn push(&self, event: Event) {
+        if let Event::Message { .. } = &event {
+            crate::trace::stored();
+        }
         let was_empty = {
             let mut events = self.events.lock().unwrap();
             // (a newer code replaces one still waiting: only the newest can be scanned)
@@ -109,7 +112,14 @@ impl Shared {
             events.push_back(event);
             events.len() == 1
         };
-        if was_empty && let Some(wake) = self.wake.0 {
+        if was_empty {
+            self.nudge();
+        }
+    }
+
+    /// Has the app draw a frame.
+    pub fn nudge(&self) {
+        if let Some(wake) = self.wake.0 {
             unsafe { wake(self.wake.1) };
         }
     }

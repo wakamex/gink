@@ -151,6 +151,18 @@ void gsc_report_use(bool on);
 void gsc_log_start(const char *dir);
 void gsc_log(const char *text);
 
+// ---- Where the time goes ----
+
+// Says that a frame was drawn: how long that took, its steps with their times as text, and whether it was
+// the first after messages came. A slow one goes to the log.
+void gsc_frame(double ms, const char *steps, bool arrived);
+// Answers questions about it on a TCP port of this machine alone, with times and counts only
+// (core/src/trace.rs). Someone asking there for a trial has gsc_bench_wanted return true once; what the
+// trial said is given to gsc_bench_done.
+void gsc_debug_port(gsc_core *core, int port);
+bool gsc_bench_wanted(void);
+void gsc_bench_done(const char *said);
+
 // Accepts a conversation held apart as a request. Until then the core tells its writer neither that
 // their messages were read nor that an answer is being typed; sending them a message accepts it
 // too, and so does accepting it on another of the account's devices. The account's other devices

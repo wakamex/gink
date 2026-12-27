@@ -30,6 +30,7 @@
 #include "key.h"
 #include "block.h"
 #include "start.h"
+#include "timing.h"
 #include "table.h"
 
 #define MAX_ACCOUNTS 8
@@ -92,6 +93,7 @@ typedef struct {
     int turns;              // how one person's messages are told from the next's: one of the TURNS_ ways below
     bool compact;           // a message soon after the same person's last is a line under it, with no name over it
     bool rules;             // and a thin line across parts the two
+    int debug_port;         // where the core tells what its time goes on, on this machine alone; 0 (unless the settings file says) for nowhere
     bool hardware_video;    // videos are decoded by the graphics card where that can be had
     bool start_at_login;    // the system starts the program, hidden, when the user signs in (Windows only so far)
     char video_path[24];    // how the last video drawn was decoded, as gesso names it
@@ -280,10 +282,10 @@ static void read_members(app *a) {
 }
 
 static void read_messages(app *a) {
-    a->nmessages = a->open ? gsc_messages(a->core, a->open, 0, a->messages, a->wanted) : 0;
+    TIMED("messages", a->nmessages = a->open ? gsc_messages(a->core, a->open, 0, a->messages, a->wanted) : 0);
     a->heights_width = 0;
     a->nfiles = 0;
-    read_files(a, 0, a->nmessages);
+    TIMED("files", read_files(a, 0, a->nmessages));
 }
 
 // The conversation whose notification the user clicked, handed over from the notifications' thread.
@@ -354,8 +356,9 @@ static void read_conversations_and_notify(app *a) {
     static struct { int64_t id; int unread; } before[MAX_CONVERSATIONS];
     int nbefore = a->nconversations;
     for (int i = 0; i < nbefore; i++) before[i].id = a->conversations[i].id, before[i].unread = a->conversations[i].unread;
-    a->nconversations = SDL_min(gsc_conversations(a->core, a->conversations, MAX_CONVERSATIONS), MAX_CONVERSATIONS);
-    read_faces(a);
+    TIMED("chat list", a->nconversations = SDL_min(gsc_conversations(a->core, a->conversations, MAX_CONVERSATIONS), MAX_CONVERSATIONS));
+    TIMED("faces", read_faces(a));
+    Uint64 notifying = SDL_GetPerformanceCounter();
     for (int i = 0; i < a->nconversations; i++) {
         const gsc_conversation *c = &a->conversations[i];
         int was = 0;
@@ -369,12 +372,13 @@ static void read_conversations_and_notify(app *a) {
         if (c->unread > was && !c->muted && !(c->id == a->open && a->focused)) gs_notify_show(tag, c->title, body);
         else if (was && !c->unread) gs_notify_close(tag);
     }
+    timing_add("notify", notifying);
     list_conversations(a);
 }
 
 static void read_conversations(app *a) {
-    a->nconversations = SDL_min(gsc_conversations(a->core, a->conversations, MAX_CONVERSATIONS), MAX_CONVERSATIONS);
-    read_faces(a);
+    TIMED("chat list", a->nconversations = SDL_min(gsc_conversations(a->core, a->conversations, MAX_CONVERSATIONS), MAX_CONVERSATIONS));
+    TIMED("faces", read_faces(a));
     list_conversations(a);
 }
 
@@ -414,17 +418,19 @@ static void take_message(app *a, int64_t id) {
     a->heights_width = 0;  // (measuring again costs little: a text's height is kept)
 }
 
-static void drain_events(app *a) {
+// Returns whether a message came.
+static bool drain_events(app *a) {
     gsc_event e;
-    bool accounts = false, conversations = false, messages = false, arrived = false;
+    bool accounts = false, conversations = false, messages = false, arrived = false, came = false;
     while (gsc_event_next(a->core, &e)) {
+        came |= e.type == GSC_EVENT_MESSAGE;
         if (e.type == GSC_EVENT_ACCOUNT) accounts = true;
         else if (e.type == GSC_EVENT_CONVERSATIONS) conversations = messages = true;  // (a picture may have changed, of someone in the open conversation too)
         else if (e.type == GSC_EVENT_LISTED) conversations = true;
         else if (e.type == GSC_EVENT_MESSAGE_CHANGED || (e.type == GSC_EVENT_MESSAGE && e.message)) {
             // (one message: it alone is read, unless the whole conversation is to be read anyway)
             conversations = true;
-            if (e.conversation == a->open && !messages) take_message(a, e.message);
+            if (e.conversation == a->open && !messages) TIMED("one message", take_message(a, e.message));
             if (e.type == GSC_EVENT_MESSAGE && e.conversation == a->open) {
                 arrived = true, a->typing_until = 0;  // (a message from someone ends their typing)
                 if (a->wanted < MAX_MESSAGES) a->wanted++;
@@ -456,8 +462,27 @@ static void drain_events(app *a) {
     if (accounts) a->naccounts = SDL_min(gsc_accounts(a->core, a->accounts, MAX_ACCOUNTS), MAX_ACCOUNTS);
     if (messages) read_messages(a);
     // A message that arrives in the open conversation is read at once.
-    if ((messages || arrived) && a->open && a->focused) gsc_mark_read(a->core, a->open);
-    if (conversations) read_conversations_and_notify(a), read_members(a);
+    if ((messages || arrived) && a->open && a->focused) TIMED("mark read", gsc_mark_read(a->core, a->open));
+    if (conversations) {
+        read_conversations_and_notify(a);
+        TIMED("members", read_members(a));
+    }
+    return came;
+}
+
+// What a new message costs, tried ten times over for the debug port.
+static void bench(app *a) {
+    enum { TIMES = 10 };
+    char said[800];
+    timing_begin();
+    for (int i = 0; i < TIMES; i++) {
+        read_conversations(a);
+        TIMED("members", read_members(a));
+        if (a->nmessages) TIMED("one message", take_message(a, a->messages[a->nmessages - 1].id));
+    }
+    double ms = timing_ms() / TIMES;
+    snprintf(said, sizeof said, "%d conversations, %d messages held; a new message costs %.1f ms before it is drawn: %s\n", a->nconversations, a->nmessages, ms, timing_steps(TIMES));
+    gsc_bench_done(said);
 }
 
 static void clock_text(int64_t ms, char *out, size_t size) {
@@ -502,7 +527,7 @@ static void apply_settings(app *a, gs_ui *ui, bool keep) {
     a->heights_width = 0;
     if (!keep) return;
     char text[360];
-    int n = snprintf(text, sizeof text, "square_pictures %d\nfont %d\nfont_size %d\nline_extra %d\nsoft %d\ncontrols %d\nhardware_video %d\nturns %d\nlist_width %d\nstart_at_login %d\nreport_use %d\ncompact %d\nrules %d\n", a->square_pictures, a->font, (int)a->font_size, (int)a->line_extra, a->soft, a->controls, a->hardware_video, a->turns, (int)a->list_w, a->start_at_login, a->report_use, a->compact, a->rules);
+    int n = snprintf(text, sizeof text, "square_pictures %d\nfont %d\nfont_size %d\nline_extra %d\nsoft %d\ncontrols %d\nhardware_video %d\nturns %d\nlist_width %d\nstart_at_login %d\nreport_use %d\ncompact %d\nrules %d\ndebug_port %d\n", a->square_pictures, a->font, (int)a->font_size, (int)a->line_extra, a->soft, a->controls, a->hardware_video, a->turns, (int)a->list_w, a->start_at_login, a->report_use, a->compact, a->rules, a->debug_port);
     SDL_SaveFile(a->settings_path, text, n);
 }
 
@@ -3291,6 +3316,9 @@ int main(int argc, char **argv) {
     a.compact = settings && strstr(settings, "compact 1");
     a.rules = settings && strstr(settings, "rules 1");
     a.report_use = !(settings && strstr(settings, "report_use 0"));
+    const char *port = settings ? strstr(settings, "debug_port ") : NULL;
+    a.debug_port = port ? SDL_atoi(port + 11) : 0;
+    gsc_debug_port(a.core, a.debug_port);
     gsc_report_use(a.report_use);
     const char *list_width = settings ? strstr(settings, "list_width ") : NULL;
     a.list_w = list_width ? SDL_atoi(list_width + 11) : LIST_W;  // (0 is its pictures alone)
@@ -3471,7 +3499,9 @@ int main(int argc, char **argv) {
         if (chosen.picture_of) a.picturing = chosen.picture_of, memcpy(a.picture_path, chosen.picture, sizeof a.picture_path);
         chosen.nattach = 0, chosen.save = 0, chosen.picture_of = 0;
         SDL_UnlockMutex(chosen.lock);
-        drain_events(&a);
+        if (gsc_bench_wanted()) bench(&a);
+        timing_begin();
+        bool came = drain_events(&a);
         // A click on a notification brings the window forward on that conversation.
         for (int64_t wanted = SDL_SetAtomicInt(&notified, 0), i = 0; wanted && i < a.nconversations; i++)
             if (a.conversations[i].id == wanted) open_conversation(&a, (int)i, MESSAGES_FIRST), SDL_SetAtomicInt(&wants_window, 1);
@@ -3506,7 +3536,7 @@ int main(int argc, char **argv) {
         const gs_ui_style *s = gs_ui_style_of(ui);
         SDL_SetRenderDrawColorFloat(ren, s->background.r, s->background.g, s->background.b, 1);
         SDL_RenderClear(ren);
-        frame(&a, ui);
+        TIMED("draw", frame(&a, ui));
         if (gs_images_end_frame(a.images)) wake(NULL);  // (a picture finished loading: draw it)
         // (a shot is of a frame that shows all its text)
         if (shot && SDL_GetTicks() - started >= (Uint64)(after * 1000) && gs_ui_wait_ms(ui) != 0) code = gs_draw_save_png(ren, shot) ? 0 : 1, running = false;
@@ -3520,7 +3550,10 @@ int main(int argc, char **argv) {
                 running = false;
             }
         }
-        SDL_RenderPresent(ren);
+        // (the last step waits for the display's refresh, and is not counted as the frame's)
+        double drawn_ms = timing_ms();
+        TIMED("present", SDL_RenderPresent(ren));
+        gsc_frame(drawn_ms, timing_steps(1), came);
     }
 
     // Notifications go with the program: a click on one left behind would reach nobody.
