@@ -58,6 +58,8 @@ const REST: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(30);
 /// How often names and relay lists are looked up again.
 const STALE: Duration = Duration::from_secs(3600);
+/// How long until someone is looked up again who had no name yet when they write, or could not be reached.
+const SOON: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// A wrap is dated up to two days before it was sent; an hour more is for clocks that differ.
 const LOOKBACK_S: u64 = 49 * 3600;
 /// How many events are asked for at once, which is as many as most relays give.
@@ -185,6 +187,8 @@ struct Gathered {
 struct Person {
     relays: Vec<RelayUrl>,
     asked: Instant,
+    /// Whether something was missing: they publish no name, or a message did not reach them.
+    wanting: bool,
     /// Where their picture is, "" when their profile names none; None when no profile was found.
     picture: Option<String>,
 }
@@ -816,7 +820,7 @@ impl Backend {
             break;
         }
         // (only now, as who is asked about are those the account has conversations with)
-        if others.iter().any(|person| !self.people.borrow().contains_key(person)) {
+        if others.iter().any(|person| self.is_due(person)) {
             self.names.notify_one();
         }
         Ok(())
@@ -917,8 +921,9 @@ impl Backend {
             let relays = list(Kind::InboxRelays).or_else(|| list(Kind::RelayList)).unwrap_or_else(|| self.relays_of(&person));
             let profile = newest.get(&(person, Kind::Metadata));
             let picture = profile.map(|p| profile_picture(&p.content)).or_else(|| self.people.borrow().get(&person)?.picture.clone());
-            self.people.borrow_mut().insert(person, Person { relays, asked: Instant::now(), picture });
-            if let Some(name) = profile.and_then(|profile| profile_name(&profile.content)) {
+            let name = profile.and_then(|profile| profile_name(&profile.content));
+            self.people.borrow_mut().insert(person, Person { relays, asked: Instant::now(), wanting: name.is_none(), picture });
+            if let Some(name) = name {
                 names.push((person.to_hex(), name));
             }
         }
@@ -970,6 +975,10 @@ impl Backend {
         Ok(people)
     }
 
+    fn is_due(&self, person: &PublicKey) -> bool {
+        self.people.borrow().get(person).is_none_or(|p| p.asked.elapsed() >= if p.wanting { SOON } else { STALE })
+    }
+
     /// Looks up whoever has not been for a while: at once when someone new is met.
     async fn keep_names(self: Rc<Self>, tell: mpsc::UnboundedSender<Told>) {
         loop {
@@ -977,7 +986,7 @@ impl Backend {
                 _ = self.names.notified() => {},
                 _ = tokio::time::sleep(STALE) => {},
             }
-            let due: Vec<PublicKey> = self.everybody().await.unwrap_or_default().into_iter().filter(|person| self.people.borrow().get(person).is_none_or(|p| p.asked.elapsed() >= STALE)).collect();
+            let due: Vec<PublicKey> = self.everybody().await.unwrap_or_default().into_iter().filter(|person| self.is_due(person)).collect();
             for some in due.chunks(100) {
                 if let Err(error) = self.look_up(some.to_vec()).await {
                     crate::log::line(&format!("nostr: names were not looked up: {error}"));
@@ -1139,6 +1148,11 @@ impl Backend {
                     }
                 },
                 result => {
+                    // (they may publish other relays by the next try)
+                    if let Some(p) = self.people.borrow_mut().get_mut(&person) {
+                        p.wanting = true;
+                    }
+                    self.names.notify_one();
                     let name = db.person_name(self.account, &person.to_hex()).await.map_err(|e| Failed::Now(text(e)))?;
                     match result {
                         Err(error) => failed = Some(if person == self.me() { format!("the account's own relays did not take its copy: {error}") } else { format!("{name} was not reached: {error}") }),
@@ -1843,6 +1857,35 @@ mod tests {
         drop(account);
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(shared.db.conversations().await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_name_and_relays_published_later_are_found_when_needed() {
+        let (_relay, url) = relay().await;
+        let dir = folder("later");
+        let bob = Peer::new(&url, "").await;
+        // (one that nobody answers at)
+        bob.publish(EventBuilder::new(Kind::InboxRelays, "").tag(Tag::parse(["relay", "ws://127.0.0.1:9"]).unwrap()).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 5))).await;
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let account = Account::start(&dir, &format!("{} {url}", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        bob.write(&[me], "who am I?", Timestamp::now().as_secs(), &[]).await;
+        let npub = short(&bob.key());
+        until("the first message", async || account.texts(&npub).await == ["who am I?"]).await;
+        tokio::time::sleep(SOON * 2).await;
+        bob.publish(EventBuilder::new(Kind::Metadata, r#"{"name":"Bob"}"#).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 5))).await;
+        bob.write(&[me], "and now?", Timestamp::now().as_secs() + 1, &[]).await;
+        until("Bob's name", async || account.titled("Bob").await.is_some()).await;
+        let id = account.say("Bob", "hello Bob", None).await;
+        tokio::time::sleep(SOON * 2).await;
+        bob.publish(EventBuilder::new(Kind::InboxRelays, "").tag(Tag::parse(["relay", &url]).unwrap()).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 10))).await;
+        until("the failure", async || !account.state().1.is_empty()).await;
+        tokio::time::sleep(SOON).await;
+        account.commands.send(Command::Flush).ok().unwrap();
+        until("the message at Bob's", async || bob.got().await.iter().any(|r| r.content == "hello Bob")).await;
+        until("sent", async || account.shared.db.message_shown(id).await.unwrap().unwrap().1.status == 0).await;
         let _ = std::fs::remove_dir_all(&dir);
     }
 
