@@ -87,7 +87,7 @@ typedef struct {
     int font;               // which of the fonts below text is drawn in
     double font_size;       // of message text, in points; the other sizes follow it
     double line_extra;      // points of room added between lines, over what the font itself asks
-    bool controls;          // the status bar shows every choice and the figures for judging them, not the text size alone
+    bool controls;          // a row under the status bar shows the rest of the choices and the figures for judging them
     int turns;              // how one person's messages are told from the next's: one of the TURNS_ ways below
     bool compact;           // a message soon after the same person's last is a line under it, with no name over it
     bool hardware_video;    // videos are decoded by the graphics card where that can be had
@@ -202,11 +202,10 @@ typedef struct {
     bool narrow;            // the window has room for the list or a conversation, not both (a phone held upright)
     int adding;             // the field that adds an account is open under the status bar: 0 no, 1 for Nostr, 2 for IRC
     const char *add_error;  // why the last one was not added, or NULL
-    bool to_sign_in;        // the field is given the keyboard in the frame after the click that opened it, which would take it away
+    Uint64 to_sign_in;      // the frame of the click that opened the field, which is given the keyboard in the next: that click would take it away. 0 once it has it
     int64_t leaving;        // the account the user is asked about removing, 0 for none
     start_question start;
     int64_t started;        // the conversation it led to, opened in the frame after
-    bool settings_open;     // in a narrow window, the settings are shown on a row under the status bar
     char sign_in[512];      // what is typed there, a secret key or an address with a password: wiped once used
     bool focused;           // the window has the keyboard: only then is what it shows counted as read
     // The code to show while an account waits to be linked.
@@ -501,116 +500,101 @@ static void apply_settings(app *a, gs_ui *ui, bool keep) {
 // it is a secret, and is wiped.
 static void open_adding(app *a, gs_ui *ui, int adding) {
     SDL_memset(a->sign_in, 0, sizeof a->sign_in);
-    a->adding = adding, a->add_error = NULL, a->to_sign_in = adding;
+    a->adding = adding, a->add_error = NULL, a->to_sign_in = adding ? a->frame : 0;
     if (adding) wake(NULL);
     else gs_ui_focus(ui, NULL);
 }
 
-// One row per account: who it is, how its connection is, and what last went wrong. A client that has
-// stopped receiving should say so here instead of looking idle.
-// The settings, drawn from the right of a row of the status bar: the size of the text and, with
-// "controls 1" in the settings file, the rest; the build and its notices. True when one changed.
-static bool settings_row(app *a, gs_ui *ui, gs_rect *at) {
+// A word of the status bar that is clicked, in `r` or at the right end of a row.
+static bool bar_word(gs_ui *ui, gs_rect r, const char *text, bool lit) {
     const gs_ui_style *s = gs_ui_style_of(ui);
-    gs_rect row = *at;
+    gs_ui_text(ui, r, text, s->small_px, lit || gs_ui_hovered(ui, r) ? s->accent : s->muted, -1);
+    return gs_ui_clicked(ui, r);
+}
+
+#define WORD_GAP 16.0f      // between two words of the status bar
+
+static gs_rect word_right(gs_ui *ui, gs_rect *row, const char *text) {
+    gs_rect r = gs_cut_right(row, gs_ui_text_width(ui, text, gs_ui_style_of(ui)->small_px));
+    gs_cut_right(row, WORD_GAP);
+    return r;
+}
+
+// One more row of the status bar, whose words stand in its whole height.
+static gs_rect bar_row(gs_ui *ui, gs_rect *r) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    gs_rect row = gs_cut_top(r, s->row);
+    gs_ui_fill(ui, row, s->panel);
+    return row.x += 8, row.w -= 16, row;
+}
+
+// The settings, in a menu under their word in the status bar. It stays open for the choices one looks
+// at the messages to make. True when one changed.
+static bool settings_menu(app *a, gs_ui *ui, gs_rect anchor) {
+    char larger[40], updates[80];
+    snprintf(larger, sizeof larger, "Larger text (now %d)", (int)a->font_size);
+    snprintf(updates, sizeof updates, "Updates: %s, build %s", a->update_on ? "on" : "off", gsc_build());
+    float width = SDL_max(gs_ui_text_width(ui, larger, gs_ui_style_of(ui)->text_px), a->updating ? gs_ui_text_width(ui, updates, gs_ui_style_of(ui)->text_px) : 0) + 24;
+    if (!gs_ui_menu_begin(ui, "settings", anchor, width)) return false;
     bool changed = false;
-    // At the far right, the size of the text: a field to type it in, then buttons that take one
-    // off and add one. The buttons are outermost so that they stay under the pointer as the text,
-    // and with it everything else in this bar, grows or shrinks.
-    float button = s->row - 8;  // (their height; they are a row wide, which a "+" needs at the smallest sizes)
-    gs_rect more = gs_cut_right(&row, s->row), less = gs_cut_right(&row, s->row), size = gs_cut_right(&row, s->row * 1.4f);
-    more.y += 4, more.h = button, less.y += 4, less.h = button, size.y += 4, size.h = button;
-    double before = a->font_size;
-    if (gs_ui_button(ui, more, "+")) a->font_size += 1;
-    if (gs_ui_button(ui, less, "-")) a->font_size -= 1;
-    gs_ui_number(ui, size, "font-size", &a->font_size, FONT_MIN, FONT_MAX, 1, 0);
-    changed = a->font_size != before;
-    gs_cut_right(&row, 16);
-    // Another account, beside Signal's (see add_account).
-    gs_rect add = gs_cut_right(&row, gs_ui_text_width(ui, "Add account", s->small_px));
-    gs_ui_text(ui, add, "Add account", s->small_px, gs_ui_hovered(ui, add) || a->adding ? s->accent : s->muted, 1);
-    if (gs_ui_clicked(ui, add)) open_adding(a, ui, !a->adding);
-    gs_cut_right(&row, 16);
-    // The rest of the choices and the figures for judging them are drawn only when the settings
-    // file says "controls 1": the font, the colours, the room between lines, the font's height and
-    // the count of characters in view. Without it they stay as the file, or the defaults, have them.
-    if (a->controls) {
-        // (which renderer draws, and so whether videos can be decoded by the graphics card)
-        const char *drawn_by = SDL_GetRendererName(a->renderer);
-        gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, drawn_by, s->small_px)), drawn_by, s->small_px, s->muted, 1);
-        gs_cut_right(&row, 16);
-        // Its font, which a click exchanges for the next of those there are.
-        const char *font = font_names[a->font];
-        gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, font, s->small_px));
-        gs_ui_text(ui, choice, font, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
-        if (gs_ui_clicked(ui, choice)) a->font = (a->font + 1) % FONTS, changed = true;
-        gs_cut_right(&row, 16);
-        // How much the messages in view say, as a count of their characters, for judging a font and a
-        // size by what they fit. (Square or round pictures has no link here for now; square is the default.)
-        // With it, in pixels, how tall the font's letters stand from their lowest to their highest, and how
-        // much room is left between that height on one line and on the next.
-        // The room between lines is a field: what the font asks is 0, and a number adds that many points.
-        char shown[96];
-        float ascent = 0, descent = 0, pixels = s->text_px * gs_ui_scale(ui);
-        gs_fontset_vmetrics(a->fonts[a->font], pixels, &ascent, &descent, NULL);
-        snprintf(shown, sizeof shown, "%d chars shown", a->shown_chars);
-        gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, shown, s->small_px)), shown, s->small_px, s->muted, 1);
-        gs_cut_right(&row, 16);
-        gs_rect extra = gs_cut_right(&row, s->row * 1.2f);
-        extra.y += 4, extra.h = button;
-        double spaced = a->line_extra;
-        gs_ui_number(ui, extra, "line-extra", &a->line_extra, 0, LINE_EXTRA_MAX, 1, 0);
-        changed |= a->line_extra != spaced;
-        gs_cut_right(&row, 6);
-        snprintf(shown, sizeof shown, "font %.1f px    line spacing", ascent - descent);
-        gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, shown, s->small_px)), shown, s->small_px, s->muted, 1);
-        gs_cut_right(&row, 16);
-        // The colours: as the interface came, or softer.
-        const char *colours = a->soft ? "Soft colours" : "Sharp colours";
-        choice = gs_cut_right(&row, gs_ui_text_width(ui, colours, s->small_px));
-        gs_ui_text(ui, choice, colours, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
-        if (gs_ui_clicked(ui, choice)) a->soft = !a->soft, changed = true;
-        gs_cut_right(&row, 16);
-    }
+    if (gs_ui_menu_item(ui, larger, a->font_size < FONT_MAX)) a->font_size += 1, changed = true;
+    if (gs_ui_menu_item(ui, "Smaller text", a->font_size > FONT_MIN)) a->font_size -= 1, changed = true;
+    // Whether a person's messages in quick succession stand as lines under one name.
+    if (gs_ui_menu_item(ui, a->compact ? "Compact: on" : "Compact: off", true)) a->compact = !a->compact, a->heights_width = 0, changed = true;
     // Whether each message has a thin bar in its writer's colour down its left, beside the
     // coloured names (the other ways of marking turns are chosen in the settings file alone).
-    if (a->turns == TURNS_NAMES || a->turns == TURNS_BARS) {
-        const char *bars = a->turns == TURNS_BARS ? "Bars on" : "Bars off";
-        gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, bars, s->small_px));
-        gs_ui_text(ui, choice, bars, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
-        if (gs_ui_clicked(ui, choice)) a->turns = a->turns == TURNS_BARS ? TURNS_NAMES : TURNS_BARS, changed = true;
-        gs_cut_right(&row, 16);
-    }
-    // Whether a person's messages in quick succession stand as lines under one name.
-    {
-        const char *compact = a->compact ? "Compact on" : "Compact off";
-        gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, compact, s->small_px));
-        gs_ui_text(ui, choice, compact, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
-        if (gs_ui_clicked(ui, choice)) a->compact = !a->compact, a->heights_width = 0, changed = true;
-        gs_cut_right(&row, 16);
-    }
-    // A test build that updates itself: whether it does, and, once a new build is in place, a way
-    // to start it now rather than when the user next leaves the program be.
-    if (a->updating) {
-        // (it says it is a test build, and which, as the title does)
-        char said[80];
-        snprintf(said, sizeof said, a->updated ? "Restart to update" : a->update_on ? "Test build %s, updates on" : "Test build %s, updates off", gsc_build());
-        gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, said, s->small_px));
-        gs_ui_text(ui, choice, said, s->small_px, a->updated || gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
-        if (gs_ui_clicked(ui, choice)) {
-            if (a->updated) a->restart_now = true, wake(NULL);
-            else a->update_on = !a->update_on, set_update_consent(a->update_path, a->update_on), gsc_update_enable(a->update_on);
-        }
-        gs_cut_right(&row, 16);
-    }
-    // (what an update did, said once until clicked)
-    if (a->notice[0]) {
-        gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, a->notice, s->small_px));
-        gs_ui_text(ui, choice, a->notice, s->small_px, s->accent, 1);
-        if (gs_ui_clicked(ui, choice)) a->notice[0] = 0;
-        gs_cut_right(&row, 16);
-    }
-    *at = row;
+    if ((a->turns == TURNS_NAMES || a->turns == TURNS_BARS) && gs_ui_menu_item(ui, a->turns == TURNS_BARS ? "Bars: on" : "Bars: off", true))
+        a->turns = a->turns == TURNS_BARS ? TURNS_NAMES : TURNS_BARS, changed = true;
+    // (a test build that updates itself says which it is, as the title does)
+    if (a->updating && gs_ui_menu_item(ui, updates, true)) a->update_on = !a->update_on, set_update_consent(a->update_path, a->update_on), gsc_update_enable(a->update_on);
+    if (gs_ui_menu_item(ui, "Add account", true)) open_adding(a, ui, !a->adding);
+    if (changed) gs_ui_menu_toggle(ui, "settings");  // (a choice has closed it)
+    gs_ui_menu_end(ui);
+    return changed;
+}
+
+// The rest of the choices and the figures for judging them, on a row of their own when the settings
+// file says "controls 1": the font, the colours, the room between lines, the font's height and
+// the count of characters in view. Without it they stay as the file, or the defaults, have them.
+static bool figures_row(app *a, gs_ui *ui, gs_rect row) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    bool changed = false;
+    // (which renderer draws, and so whether videos can be decoded by the graphics card)
+    const char *drawn_by = SDL_GetRendererName(a->renderer);
+    gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, drawn_by, s->small_px)), drawn_by, s->small_px, s->muted, 1);
+    gs_cut_right(&row, 16);
+    // Its font, which a click exchanges for the next of those there are.
+    const char *font = font_names[a->font];
+    gs_rect choice = gs_cut_right(&row, gs_ui_text_width(ui, font, s->small_px));
+    gs_ui_text(ui, choice, font, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
+    if (gs_ui_clicked(ui, choice)) a->font = (a->font + 1) % FONTS, changed = true;
+    gs_cut_right(&row, 16);
+    // How much the messages in view say, as a count of their characters, for judging a font and a
+    // size by what they fit. (Square or round pictures has no link here for now; square is the default.)
+    // With it, in pixels, how tall the font's letters stand from their lowest to their highest, and how
+    // much room is left between that height on one line and on the next.
+    // The room between lines is a field: what the font asks is 0, and a number adds that many points.
+    char shown[96];
+    float ascent = 0, descent = 0, pixels = s->text_px * gs_ui_scale(ui);
+    gs_fontset_vmetrics(a->fonts[a->font], pixels, &ascent, &descent, NULL);
+    snprintf(shown, sizeof shown, "%d chars shown", a->shown_chars);
+    gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, shown, s->small_px)), shown, s->small_px, s->muted, 1);
+    gs_cut_right(&row, 16);
+    gs_rect extra = gs_cut_right(&row, s->row * 1.2f);
+    extra.y += 4, extra.h = s->row - 8;
+    double spaced = a->line_extra;
+    gs_ui_number(ui, extra, "line-extra", &a->line_extra, 0, LINE_EXTRA_MAX, 1, 0);
+    changed |= a->line_extra != spaced;
+    gs_cut_right(&row, 6);
+    snprintf(shown, sizeof shown, "font %.1f px    line spacing", ascent - descent);
+    gs_ui_text(ui, gs_cut_right(&row, gs_ui_text_width(ui, shown, s->small_px)), shown, s->small_px, s->muted, 1);
+    gs_cut_right(&row, 16);
+    // The colours: as the interface came, or softer.
+    const char *colours = a->soft ? "Soft colours" : "Sharp colours";
+    choice = gs_cut_right(&row, gs_ui_text_width(ui, colours, s->small_px));
+    gs_ui_text(ui, choice, colours, s->small_px, gs_ui_hovered(ui, choice) ? s->accent : s->muted, 1);
+    if (gs_ui_clicked(ui, choice)) a->soft = !a->soft, changed = true;
+    gs_cut_right(&row, 16);
     return changed;
 }
 
@@ -622,7 +606,7 @@ static void add_account(app *a, gs_ui *ui, gs_rect *r) {
     gs_rect row = gs_cut_top(r, s->row + 8);
     gs_ui_fill(ui, row, s->panel);
     row = gs_inset(row, 4);
-    if (a->to_sign_in && !gs_ui_clicked(ui, a->area)) gs_ui_focus(ui, "sign-in"), a->to_sign_in = false;
+    if (a->to_sign_in && a->frame > a->to_sign_in) gs_ui_focus(ui, "sign-in"), a->to_sign_in = 0;
     gs_rect nostr = gs_cut_left(&row, 72), irc = gs_cut_left(&row, 56), add = gs_cut_right(&row, 72);
     if (a->adding == 1 ? gs_ui_button_primary(ui, nostr, "Nostr") : gs_ui_button(ui, nostr, "Nostr")) open_adding(a, ui, 1);
     if (a->adding == 2 ? gs_ui_button_primary(ui, irc, "IRC") : gs_ui_button(ui, irc, "IRC")) open_adding(a, ui, 2);
@@ -658,66 +642,99 @@ static bool rename_patiently(const char *from, const char *to) {
 // An account not online for this long has missed its reconnections, which come every 30 seconds.
 #define DOWN_WARN_MS (5 * 60 * 1000)
 
-static void health(app *a, gs_ui *ui, gs_rect *r) {
-    static const char *const states[] = { "waiting to be linked", "connecting", "catching up", "online", "offline" };
-    const gs_ui_style *s = gs_ui_style_of(ui);
-    for (int i = 0; i < a->naccounts; i++) {
-        const gsc_account *ac = &a->accounts[i];
-        gs_rect row = gs_cut_top(r, s->row);
-        gs_ui_fill(ui, row, s->panel);
-        row = gs_inset(row, 8), row.y -= 8, row.h += 16;
-        // The settings, the build and its notices are on the first account's row; in a narrow window,
-        // a phone's, behind a button that shows them on a row of their own, so the account's state shows.
-        bool changed = false;
-        if (i == 0 && !a->narrow) changed = settings_row(a, ui, &row);
-        else if (i == 0) {
-            gs_rect more = gs_cut_right(&row, gs_ui_text_width(ui, "Settings", s->small_px));
-            gs_ui_text(ui, more, "Settings", s->small_px, gs_ui_hovered(ui, more) || a->settings_open ? s->accent : s->muted, 1);
-            if (gs_ui_clicked(ui, more)) a->settings_open = !a->settings_open;
-            gs_cut_right(&row, 16);
-        }
-        // The way to a Signal account's notes to itself, which the list shows only once written.
-        bool signal = !strcmp(ac->protocol, "signal");
-        gs_rect note = signal ? gs_cut_right(&row, gs_ui_text_width(ui, "Note to Self", s->small_px)) : (gs_rect){ 0 };
-        if (signal) gs_ui_text(ui, note, "Note to Self", s->small_px, gs_ui_hovered(ui, note) ? s->accent : s->muted, 1);
-        if (signal && gs_ui_clicked(ui, note)) {
-            int64_t id = gsc_note_to_self(a->core, ac->id);
-            for (int c = 0; id && c < a->nconversations; c++)
-                if (a->conversations[c].id == id) a->query[0] = 0, open_conversation(a, c, MESSAGES_FIRST), a->to_draft = true;
-        }
-        if (signal) gs_cut_right(&row, 16);
-        // The way out of the others, and on Nostr, which has no list of contacts, to writing to someone new.
-        if (!signal && (!a->narrow || a->settings_open)) {
-            gs_rect remove = gs_cut_right(&row, gs_ui_text_width(ui, "Remove", s->small_px));
-            gs_ui_text(ui, remove, "Remove", s->small_px, gs_ui_hovered(ui, remove) ? s->accent : s->muted, 1);
-            if (gs_ui_clicked(ui, remove)) a->leaving = ac->id, wake(NULL);
-            gs_cut_right(&row, 16);
-        }
-        if (!strcmp(ac->protocol, "nostr")) {
-            gs_rect start = gs_cut_right(&row, gs_ui_text_width(ui, "New message", s->small_px));
-            gs_ui_text(ui, start, "New message", s->small_px, gs_ui_hovered(ui, start) ? s->accent : s->muted, 1);
-            if (gs_ui_clicked(ui, start)) start_ask(&a->start, ac->id), wake(NULL);
-            gs_cut_right(&row, 16);
-        }
-        if (changed) apply_settings(a, ui, true), wake(NULL);  // (the next frame is drawn with what was chosen)
-        // (the account's state alone: its number, its last arrival and its count of undecryptable
-        // messages are in the log and in the conversations themselves)
-        char line[160];
-        snprintf(line, sizeof line, "%s    %s", ac->protocol, states[ac->state]);
-        // (an account kept from its messages for longer than a reconnection takes stands out)
-        bool down = ac->state != GSC_ACCOUNT_ONLINE && ac->state != GSC_ACCOUNT_SIGNING_IN;
-        if (!down) a->down_since[i] = 0;
-        else if (!a->down_since[i]) a->down_since[i] = SDL_GetTicks();
-        bool long_down = down && SDL_GetTicks() - a->down_since[i] >= DOWN_WARN_MS;
-        float w = gs_ui_text(ui, row, line, s->small_px, long_down ? s->warning : ac->state == GSC_ACCOUNT_ONLINE ? s->text : s->muted, -1);
-        gs_cut_left(&row, w + 16);
-        if (ac->error[0]) gs_ui_text(ui, row, ac->error, s->small_px, s->warning, -1);
+static const char *const account_states[] = { "waiting to be linked", "connecting", "catching up", "online", "offline" };
+
+// What the status bar says of an account: its name while it is online or room is short, and otherwise its state too.
+static void account_words(const gsc_account *ac, bool brief, char *out, size_t size) {
+    snprintf(out, size, "%s%s%s", ac->protocol, brief || ac->state == GSC_ACCOUNT_ONLINE ? "" : " ", brief || ac->state == GSC_ACCOUNT_ONLINE ? "" : account_states[ac->state]);
+}
+
+// An account's menu, under its name in the status bar: how it is, and what is done with it.
+static void account_menu(app *a, gs_ui *ui, const gsc_account *ac, const char *id, gs_rect anchor) {
+    bool signal = !strcmp(ac->protocol, "signal"), nostr = !strcmp(ac->protocol, "nostr");
+    char state[40];
+    snprintf(state, sizeof state, "%s", account_states[ac->state]);
+    state[0] = (char)SDL_toupper(state[0]);
+    float px = gs_ui_style_of(ui)->text_px, width = SDL_max(gs_ui_text_width(ui, "Remove account", px), gs_ui_text_width(ui, state, px)) + 24;
+    if (!gs_ui_menu_begin(ui, id, anchor, width)) return;
+    gs_ui_menu_item(ui, state, false);
+    // The way to a Signal account's notes to itself, which the list shows only once written.
+    if (signal && gs_ui_menu_item(ui, "Note to Self", ac->state != GSC_ACCOUNT_SIGNING_IN)) {
+        int64_t note = gsc_note_to_self(a->core, ac->id);
+        for (int c = 0; note && c < a->nconversations; c++)
+            if (a->conversations[c].id == note) a->query[0] = 0, open_conversation(a, c, MESSAGES_FIRST), a->to_draft = true;
     }
-    if (a->narrow && a->settings_open) {
-        gs_rect row = gs_cut_top(r, s->row);
-        gs_ui_fill(ui, row, s->panel);
-        row = gs_inset(row, 8), row.y -= 8, row.h += 16;
-        if (settings_row(a, ui, &row)) apply_settings(a, ui, true), wake(NULL);
+    if (nostr && gs_ui_menu_item(ui, "New message", true)) start_ask(&a->start, ac->id), wake(NULL);
+    if (!signal && gs_ui_menu_item(ui, "Remove account", true)) a->leaving = ac->id, wake(NULL);
+    gs_ui_menu_end(ui);
+}
+
+// The status bar, one row: the accounts, each with its state while it is not online, so that a client
+// that has stopped receiving says so instead of looking idle; what went wrong; and the settings.
+static void health(app *a, gs_ui *ui, gs_rect *r) {
+    const gs_ui_style *s = gs_ui_style_of(ui);
+    if (a->naccounts) {
+        gs_rect row = bar_row(ui, r);
+        bool changed = false;
+        gs_rect at = word_right(ui, &row, "Settings");
+        if (bar_word(ui, at, "Settings", false)) gs_ui_menu_toggle(ui, "settings");
+        changed = settings_menu(a, ui, at);
+        // Where there is no room for the states, a phone's width, the colours of the names tell them.
+        char words[60], id[40];
+        float full = 0, names = 0;
+        for (int i = 0; i < a->naccounts; i++) {
+            account_words(&a->accounts[i], false, words, sizeof words), full += gs_ui_text_width(ui, words, s->small_px) + WORD_GAP;
+            names += gs_ui_text_width(ui, a->accounts[i].protocol, s->small_px) + WORD_GAP;
+        }
+        bool brief = full > row.w;
+        // Nostr has no list of contacts, so this is the way to writing to someone new: from the account
+        // of the open conversation, or else the first.
+        int64_t from = 0, open_on = 0;
+        for (int i = 0; i < a->nconversations && a->open; i++)
+            if (a->conversations[i].id == a->open) open_on = a->conversations[i].account;
+        for (int i = 0; i < a->naccounts; i++)
+            if (!strcmp(a->accounts[i].protocol, "nostr") && (!from || a->accounts[i].id == open_on)) from = a->accounts[i].id;
+        if (from && (brief ? names : full) + gs_ui_text_width(ui, "New message", s->small_px) <= row.w && bar_word(ui, word_right(ui, &row, "New message"), "New message", false))
+            start_ask(&a->start, from), wake(NULL);
+        char wrong[400] = "";
+        for (int i = 0; i < a->naccounts; i++) {
+            const gsc_account *ac = &a->accounts[i];
+            account_words(ac, brief, words, sizeof words);
+            at = gs_cut_left(&row, gs_ui_text_width(ui, words, s->small_px));
+            gs_cut_left(&row, WORD_GAP);
+            // (an account kept from its messages for longer than a reconnection takes stands out)
+            bool down = ac->state != GSC_ACCOUNT_ONLINE && ac->state != GSC_ACCOUNT_SIGNING_IN;
+            if (!down) a->down_since[i] = 0;
+            else if (!a->down_since[i]) a->down_since[i] = SDL_GetTicks();
+            bool long_down = down && SDL_GetTicks() - a->down_since[i] >= DOWN_WARN_MS;
+            gs_ui_text(ui, at, words, s->small_px, gs_ui_hovered(ui, at) ? s->accent : long_down ? s->warning : ac->state == GSC_ACCOUNT_ONLINE ? s->text : s->muted, -1);
+            snprintf(id, sizeof id, "account-%lld", (long long)ac->id);
+            if (gs_ui_clicked(ui, at)) gs_ui_menu_toggle(ui, id);
+            account_menu(a, ui, ac, id, at);
+            if (ac->error[0]) gs_ui_tooltip(ui, at, ac->error);
+            if (ac->error[0] && !wrong[0]) snprintf(wrong, sizeof wrong, "%s: %s", ac->protocol, ac->error);
+        }
+        // A new build that is in place can be started now, rather than when the user next leaves the
+        // program be; and what an update did is said once, until clicked.
+        const char *news = a->updated ? "Restart to update" : a->notice;
+        if (news[0]) {
+            bool fits = gs_ui_text_width(ui, news, s->small_px) <= row.w;
+            gs_rect line = fits ? row : bar_row(ui, r);
+            if (bar_word(ui, word_right(ui, &line, news), news, true)) {
+                if (a->updated) a->restart_now = true, wake(NULL);
+                else a->notice[0] = 0;
+            }
+            if (fits) row = line;
+        }
+        // What went wrong stands in the room left, cut short if need be (whole while the pointer is on
+        // it), so that a connection lost for a moment does not move the messages; or below.
+        if (wrong[0]) {
+            gs_rect line = row.w >= 160 ? row : bar_row(ui, r);
+            gs_ui_text(ui, line, wrong, s->small_px, s->warning, -1);
+            if (gs_ui_text_width(ui, wrong, s->small_px) > line.w) gs_ui_tooltip(ui, line, wrong);
+        }
+        if (a->controls) changed |= figures_row(a, ui, bar_row(ui, r));
+        if (changed) apply_settings(a, ui, true), wake(NULL);  // (the next frame is drawn with what was chosen)
     }
     if (a->adding) add_account(a, ui, r);
 }
@@ -2831,7 +2848,7 @@ static void frame(app *a, gs_ui *ui) {
                  "This is a test build of gink (build %s). It can keep itself up to date: it looks for a new build every minute at updates.waka.mx, "
                  "puts it in place, and restarts when you have left it alone for two minutes, keeping what you were writing. Each look also sends a random "
                  "number for this installation, the build, and whether the window is hidden, open or in use; never your account, contacts or messages. "
-                 "You can turn this off in the status bar. Keep it up to date?", gsc_build());
+                 "You can turn this off under Settings. Keep it up to date?", gsc_build());
         int answer = gs_ui_confirm(ui, question, "Keep it up to date", "Not now", false);
         if (answer) a->update_asked = false, a->update_on = answer > 0, set_update_consent(a->update_path, a->update_on), gsc_update_enable(a->update_on);
     }
