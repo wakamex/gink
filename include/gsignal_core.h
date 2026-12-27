@@ -83,6 +83,7 @@ typedef struct {
     bool admin;             // a group the account administers, which may change who is in it
     int unread_mentions;    // of the unread messages, those that name the account (on IRC, its nick)
     bool editable;          // a group that lets the account change its name and picture
+    int64_t closed_ms;      // when the user closed it, which takes it off the list; 0 while it is open
 } gsc_conversation;
 
 // Conversations, newest first; those without messages follow, by title. Writes up to max and
@@ -188,6 +189,11 @@ int gsc_timer(gsc_core *core, int64_t conversation);
 
 // Mutes a conversation or lets it speak again, on this device only. A GSC_EVENT_CONVERSATIONS follows.
 void gsc_mute(gsc_core *core, int64_t conversation, bool muted);
+
+// Closes a conversation, or opens it again, on this device only: nothing in it is deleted, and nobody is
+// told. The next message in it, from whomever, opens it by itself unless it is muted. A
+// GSC_EVENT_CONVERSATIONS follows.
+void gsc_set_closed(gsc_core *core, int64_t conversation, bool closed);
 
 // How far an outgoing message has got. A protocol without receipts leaves it at sent. One that
 // waits is sent when the account is online; one not sent after several tries waits for gsc_resend,

@@ -289,6 +289,8 @@ CREATE TABLE spam (
     PRIMARY KEY (account_id, mark, key)
 ) WITHOUT ROWID;
 ",
+    // When the user closed a conversation, which takes it off the list; 0 while it is open.
+    "ALTER TABLE conversations ADD COLUMN closed_ms INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Someone an account blocks.
@@ -330,6 +332,8 @@ pub struct Conversation {
     pub admin: bool,
     /// For a group, whether the account may change its name and picture.
     pub editable: bool,
+    /// When the user closed it; 0 while it is on the list.
+    pub closed_ms: i64,
     /// Of the unread messages, those that mention the account.
     pub unread_mentions: i64,
 }
@@ -706,7 +710,7 @@ impl Db {
                     CASE WHEN c.kind = 1 AND m.outgoing = 0 AND m.kind = 0 THEN COALESCE(NULLIF((SELECT name FROM people WHERE account_id = c.account_id AND key = m.sender), ''), 'Someone') WHEN c.kind = 1 AND m.outgoing = 1 THEN 'me' ELSE '' END,
                     c.admin,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id AND outgoing = 0 AND read_ms IS NULL AND mentions_me = 1),
-                    c.editable
+                    c.editable, c.closed_ms
              FROM conversations c
              LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
              WHERE c.blocked = 0
@@ -714,7 +718,7 @@ impl Db {
         )
         .fetch_all(&self.0)
         .await?;
-        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14), editable: r.get(15) }).collect())
+        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14), editable: r.get(15), closed_ms: r.get(16) }).collect())
     }
 
     /// Notes whether the account is an administrator of a group. Returns whether that changed.
@@ -1009,6 +1013,11 @@ impl Db {
         Ok(())
     }
 
+    pub async fn set_closed(&self, conversation: i64, closed: bool) -> sqlx::Result<()> {
+        sqlx::query("UPDATE conversations SET closed_ms = ? WHERE id = ?").bind(if closed { crate::shared::now_ms() } else { 0 }).bind(conversation).execute(&self.0).await?;
+        Ok(())
+    }
+
     /// Up to `max` messages whose text contains `query`, whatever its case in ASCII, newest first.
     pub async fn search(&self, query: &str, max: i64) -> sqlx::Result<Vec<Hit>> {
         // (the three characters that mean something to LIKE stand for themselves)
@@ -1051,6 +1060,10 @@ impl Db {
             .bind(m.quote.map(|q| q.2).filter(|t| *t > 0))
             .execute(&self.0)
             .await?;
+        // A message brings a closed conversation back, unless it is muted; an event in it does not.
+        if done.rows_affected() > 0 && m.kind != crate::signal::EVENT {
+            sqlx::query("UPDATE conversations SET closed_ms = 0 WHERE id = ? AND closed_ms != 0 AND NOT muted").bind(m.conversation).execute(&self.0).await?;
+        }
         // A group written in for the first time gets the next number, and so does whoever writes for
         // the first time: the numbers are one count, and each is a colour of its own.
         const NEXT: &str = "(SELECT MAX(COALESCE((SELECT MAX(colour) FROM people WHERE account_id = a.id), -1), COALESCE((SELECT MAX(colour) FROM conversations WHERE account_id = a.id), -1)) + 1
@@ -1675,7 +1688,37 @@ impl Db {
 
 #[cfg(test)]
 mod tests {
-    use super::Db;
+    use super::{Db, NewMessage};
+
+    #[test]
+    fn a_closed_conversation_comes_back_with_the_next_message_unless_muted() {
+        let dir = std::env::temp_dir().join(format!("gsignal-db-test-closed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime.block_on(async {
+            let db = Db::open(&dir.join("test.db"), &[7; 32]).await.unwrap();
+            let account = db.add_account("signal", "test").await.unwrap();
+            let (id, _) = db.conversation(account, "ann", 0, "Ann").await.unwrap();
+            let add = async |sent_ms: i64, kind: i64| db.add_message(&NewMessage { conversation: id, outgoing: false, sender: "ann", sent_ms, received_ms: sent_ms, text: "hi", expire_s: 0, expire_start_ms: None, kind, quote: None }).await.unwrap();
+            let closed = async || db.conversations().await.unwrap()[0].closed_ms != 0;
+            add(1000, 0).await;
+            db.set_closed(id, true).await.unwrap();
+            assert!(closed().await);
+            // One the service gives a second time is no new message, and neither is an event.
+            assert_eq!(add(1000, 0).await, None);
+            add(2000, crate::signal::EVENT).await;
+            assert!(closed().await);
+            add(3000, 0).await;
+            assert!(!closed().await);
+            db.set_closed(id, true).await.unwrap();
+            db.set_muted(id, true).await.unwrap();
+            add(4000, 0).await;
+            assert!(closed().await);
+            db.set_closed(id, false).await.unwrap();
+            assert!(!closed().await);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn what_was_sent_is_given_again_only_to_those_it_went_to() {

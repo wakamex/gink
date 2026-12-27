@@ -55,7 +55,7 @@ const TEXT: i64 = 0;
 const UNDECRYPTABLE: i64 = 1;
 const IDENTITY_CHANGED: i64 = 2;
 /// Something that happened in a conversation and is not a message: a call, a member joining, a new timer.
-const EVENT: i64 = 4;
+pub const EVENT: i64 = 4;
 /// Attachments up to this size are fetched as they arrive.
 pub const FETCH_MAX: i64 = 32 << 20;
 /// What a message replied to shows of a long text.

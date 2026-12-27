@@ -74,6 +74,7 @@ pub struct GscConversation {
     admin: bool,
     unread_mentions: c_int,
     editable: bool,
+    closed_ms: i64,
 }
 
 #[repr(C)]
@@ -384,6 +385,7 @@ pub unsafe extern "C" fn gsc_conversations(core: *mut Core, out: *mut GscConvers
             admin: c.admin,
             unread_mentions: c.unread_mentions as c_int,
             editable: c.editable,
+            closed_ms: c.closed_ms,
         };
         unsafe { out.add(i).write(conversation) };
     }
@@ -515,6 +517,16 @@ pub unsafe extern "C" fn gsc_timer(core: *mut Core, conversation: i64) -> c_int 
 pub unsafe extern "C" fn gsc_mute(core: *mut Core, conversation: i64, muted: bool) {
     let core = unsafe { &mut *core };
     if core.runtime.block_on(core.shared.db.set_muted(conversation, muted)).is_ok() {
+        core.shared.push(Event::Conversations);
+    }
+}
+
+/// # Safety
+/// `core` came from `gsc_open`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn gsc_set_closed(core: *mut Core, conversation: i64, closed: bool) {
+    let core = unsafe { &mut *core };
+    if core.runtime.block_on(core.shared.db.set_closed(conversation, closed)).is_ok() {
         core.shared.push(Event::Conversations);
     }
 }

@@ -126,6 +126,7 @@ typedef struct {
     bool timer_open;        // the choices of disappearing timer are shown, in this place
     gs_rect timer_panel, timer_button;
     bool to_draft;          // the keyboard goes to the message field when it is next drawn
+    bool closing;           // the open conversation is to be closed once this frame is drawn
     bool to_search;         // the keyboard goes to the search field, its words selected, when it is next drawn
     bool members_open;      // a group's members are listed, in this place
     gs_rect members_panel, members_button;
@@ -324,7 +325,7 @@ static void list_conversations(app *a) {
     a->blocked.stale = true;
     a->nlisted = 0;
     for (int i = 0; i < a->nconversations; i++) {
-        if (!a->conversations[i].last_ms && a->conversations[i].id != a->open) continue;
+        if ((!a->conversations[i].last_ms || a->conversations[i].closed_ms) && a->conversations[i].id != a->open) continue;
         if (a->conversations[i].id == a->open) a->selected = a->nlisted;
         a->listed[a->nlisted++] = i;
     }
@@ -821,6 +822,8 @@ static void open_conversation(app *a, int row, int wanted) {
     // database, and what was kept for this conversation comes back.
     save_draft(a);
     a->npicked = 0, a->timer_open = a->members_open = false, a->removing = -1;
+    // (one that was closed is back on the list, from the search or a notification)
+    if (a->conversations[row].closed_ms) gsc_set_closed(a->core, a->conversations[row].id, false), a->conversations[row].closed_ms = 0;
     a->open = a->conversations[row].id, list_conversations(a);
     a->to_draft = true;
     if (a->open_path[0]) {
@@ -841,6 +844,27 @@ static void open_conversation(app *a, int row, int wanted) {
         a->unread_from = m->id, a->show_unread = true, left--;
     }
     gsc_mark_read(a->core, a->open);
+}
+
+// Takes the open conversation off the list until something is written in it or it is looked for. With
+// the list in view, the one that takes its place there is opened next; a search ends, so that the list is in view.
+static void close_conversation(app *a) {
+    stop_typing(a);
+    save_draft(a);
+    gsc_set_closed(a->core, a->open, true);
+    a->open = a->viewing = 0, a->nmessages = a->nfiles = 0, a->query[0] = 0;
+    a->timer_open = a->members_open = false, a->removing = -1;
+    read_conversations(a);
+    a->selected = SDL_min(a->selected, a->nlisted - 1);
+    wake(NULL);
+}
+
+// Opens again the conversation closed last.
+static void reopen_conversation(app *a) {
+    int last = -1;
+    for (int i = 0; i < a->nconversations; i++)
+        if (a->conversations[i].closed_ms > (last < 0 ? 0 : a->conversations[last].closed_ms)) last = i;
+    if (last >= 0) open_conversation(a, last, MESSAGES_FIRST), wake(NULL);
 }
 
 // Whether text holds the words somewhere, whatever their case in ASCII.
@@ -2397,6 +2421,8 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         // (alone in the window, it has a way back to the list)
         if (a->narrow && gs_ui_button(ui, gs_cut_left(&bar, 40), "<")) stop_typing(a), a->open = 0, gs_ui_focus(ui, NULL);
         if (a->narrow) gs_cut_left(&bar, 8);
+        if (gs_ui_button(ui, gs_cut_right(&bar, s->row), "\xC3\x97")) a->closing = true, wake(NULL);
+        gs_cut_right(&bar, 8);
         if (gs_ui_button(ui, gs_cut_right(&bar, 84), c->muted ? "Unmute" : "Mute")) gsc_mute(a->core, c->id, !c->muted);
         // The disappearing timer, for a conversation with one person: its button says what it is,
         // and opens the choices under it.
@@ -2421,7 +2447,7 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
             if (shown >= 0) snprintf(label, sizeof label, "Timer: %s", names[shown]);
             else snprintf(label, sizeof label, "Timer: %d s", now);
             gs_cut_right(&bar, 8);
-            gs_rect button = gs_cut_right(&bar, 150);
+            gs_rect button = gs_cut_right(&bar, SDL_min(150, gs_ui_text_width(ui, label, s->text_px) + 24));
             if (gs_ui_button(ui, button, label)) a->timer_open = !a->timer_open;
             if (a->timer_open) {
                 gs_rect panel = { button.x, button.y + button.h + 4, button.w, SDL_arraysize(choices) * s->row + 8 };
@@ -3134,7 +3160,7 @@ int main(int argc, char **argv) {
         if (kept) last = SDL_strtoll(kept, NULL, 10), SDL_free(kept);
     }
     for (int i = 0; i < a.nconversations; i++)
-        if (open ? !strcmp(a.conversations[i].title, open) : last && a.conversations[i].id == last) open_conversation(&a, i, MESSAGES_FIRST);
+        if (open ? !strcmp(a.conversations[i].title, open) : last && a.conversations[i].id == last && !a.conversations[i].closed_ms) open_conversation(&a, i, MESSAGES_FIRST);
 
     // (a window that brings its own graphics context when offscreen: otherwise SDL gives a macOS
     // window OpenGL, which the offscreen driver there cannot load)
@@ -3347,6 +3373,13 @@ int main(int argc, char **argv) {
                     a.viewing = 0, a.to_search = true;
                     continue;
                 }
+                // Ctrl+W closes the open conversation, and Ctrl+Shift+T brings back the one closed last.
+                if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && !(e.key.mod & SDL_KMOD_ALT) &&
+                    (e.key.key == SDLK_W || (e.key.key == SDLK_T && (e.key.mod & SDL_KMOD_SHIFT)))) {
+                    if (e.key.key == SDLK_W) a.closing = true;
+                    else reopen_conversation(&a);
+                    continue;
+                }
                 if (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_C && (e.key.mod & (SDL_KMOD_CTRL | SDL_KMOD_GUI)) && a.npicked) {
                     size_t size = 1, used = 0;
                     for (int i = 0; i < a.nmessages; i++) size += strlen(body_of(&a, &a.messages[i])) + 200;
@@ -3398,6 +3431,8 @@ int main(int argc, char **argv) {
         SDL_WindowFlags flags = SDL_GetWindowFlags(win);
         gsc_window_state((flags & (SDL_WINDOW_HIDDEN | SDL_WINDOW_MINIMIZED)) ? 0 : a.focused ? 2 : 1, a.input);
         a.input = false;
+        if (a.closing && a.open) close_conversation(&a);
+        a.closing = false;
         if (step && a.nlisted && !a.query[0]) {
             int row = SDL_clamp((a.open ? a.selected : -1) + step, 0, a.nlisted - 1);
             open_conversation(&a, a.listed[row], MESSAGES_FIRST);

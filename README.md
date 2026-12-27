@@ -20,6 +20,7 @@ Signal's own desktop program is built on [Electron](https://www.electronjs.org/)
 - A changed profile picture shows on its owner's next message. Signal Desktop looks when a conversation is opened, and otherwise every few days.
 - A photo is sent without its location, camera and time, and with every pixel as it was. Signal Desktop removes the same things by encoding the picture again, scaled down.
 - The same window holds [Nostr](https://nostr.com/) private messages and [Internet Relay Chat (IRC)](https://ircv3.net/) networks beside Signal, in one list of conversations.
+- A conversation can be closed, with the × over it or Ctrl+W, which takes it off the list and deletes nothing. The next message in it brings it back, unless it is muted; so do a search for its name and, for the one closed last, Ctrl+Shift+T. This is kept on this device only: Signal's own archive is neither changed nor followed.
 
 ### From the other unofficial clients
 
@@ -29,7 +30,7 @@ Most unofficial Signal clients are built on one Rust library, [presage](https://
 |---|---|---|
 | Where it runs | A window of its own on Windows, macOS and Linux | gurk in a terminal on Linux, macOS and FreeBSD; Flare on Linux; Whisperfish on Sailfish OS. None offers a graphical program for Windows or macOS |
 | Groups | Changes a group's name and picture, and removes members | presage has no call for any of these ([#298](https://github.com/whisperfish/presage/issues/298), [#313](https://github.com/whisperfish/presage/issues/313)); Flare lists them as blocked by presage, and Whisperfish lists invitations as not implemented |
-| Muting | Kept in step with the account's other devices | Not in presage; Flare lists it as blocked by it |
+| Muting | On this device only | Not in presage; Flare lists it as blocked by it |
 | A message that cannot be decrypted | Said in the conversation, with a session reset offered; the sender's request to send again is answered | presage drops that request, which leaves the sender in a loop ([#399](https://github.com/whisperfish/presage/issues/399)). Whisperfish's FAQ has the user delete the contact's stored identity by hand; Flare repairs such conversations itself since 0.22.1 |
 | Whether it is still receiving | The status bar says which accounts are not connected, and what went wrong | Receiving that stops without a sign is the most-discussed report in gurk's tracker ([#494](https://github.com/boxdot/gurk-rs/issues/494), [#471](https://github.com/boxdot/gurk-rs/issues/471)) |
 | After the computer sleeps, or the phone unlinks the device | Reconnects; returns to the code to scan | Flare has open reports of staying offline ([#297](https://gitlab.com/schmiddi-on-mobile/flare/-/issues/297)) and of not returning to linking ([#294](https://gitlab.com/schmiddi-on-mobile/flare/-/issues/294)) |
