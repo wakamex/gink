@@ -1998,6 +1998,9 @@ mod tests {
         until("the message at Bob's", async || bob.got().await.iter().any(|r| r.content == "hello Bob")).await;
         // A group of someone known and someone typed, and the same one again however it is asked for.
         let group = start(db, account.id, &npub(&carol), &[bob.key().to_hex()], "Trip").await.unwrap();
+        // (the account itself is counted, and one person is no group)
+        let count = async |id: i64| db.conversations().await.unwrap().into_iter().find(|c| c.id == id).unwrap().members;
+        assert_eq!((count(group).await, count(with_bob).await), (3, 0));
         assert_eq!(start(db, account.id, &format!("{},{},{}", npub(&bob), npub(&carol), me.to_bech32().unwrap()), &[], "").await, Some(group));
         account.say("Trip", "hello both", None).await;
         for person in [&bob, &carol] {

@@ -75,6 +75,7 @@ pub struct GscConversation {
     unread_mentions: c_int,
     editable: bool,
     closed_ms: i64,
+    members: c_int,
 }
 
 #[repr(C)]
@@ -386,6 +387,7 @@ pub unsafe extern "C" fn gsc_conversations(core: *mut Core, out: *mut GscConvers
             unread_mentions: c.unread_mentions as c_int,
             editable: c.editable,
             closed_ms: c.closed_ms,
+            members: c.members as c_int,
         };
         unsafe { out.add(i).write(conversation) };
     }

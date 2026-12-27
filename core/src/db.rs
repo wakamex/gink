@@ -334,6 +334,8 @@ pub struct Conversation {
     pub editable: bool,
     /// When the user closed it; 0 while it is on the list.
     pub closed_ms: i64,
+    /// How many are in a group, the account among them; 0 where that is not known.
+    pub members: i64,
     /// Of the unread messages, those that mention the account.
     pub unread_mentions: i64,
 }
@@ -710,15 +712,17 @@ impl Db {
                     CASE WHEN c.kind = 1 AND m.outgoing = 0 AND m.kind = 0 THEN COALESCE(NULLIF((SELECT name FROM people WHERE account_id = c.account_id AND key = m.sender), ''), 'Someone') WHEN c.kind = 1 AND m.outgoing = 1 THEN 'me' ELSE '' END,
                     c.admin,
                     (SELECT COUNT(*) FROM messages WHERE conversation_id = c.id AND outgoing = 0 AND read_ms IS NULL AND mentions_me = 1),
-                    c.editable, c.closed_ms
-             FROM conversations c
+                    c.editable, c.closed_ms,
+                    -- (Signal's list of a group leaves the account out, and IRC's keeps those who have gone)
+                    CASE WHEN c.kind = 1 THEN (SELECT CASE a.protocol WHEN 'nostr' THEN COUNT(*) WHEN 'signal' THEN COUNT(*) + (COUNT(*) > 0) ELSE 0 END FROM members WHERE conversation_id = c.id) ELSE 0 END
+             FROM conversations c JOIN accounts a ON a.id = c.account_id
              LEFT JOIN messages m ON m.id = (SELECT MAX(id) FROM messages WHERE conversation_id = c.id)
              WHERE c.blocked = 0
              ORDER BY COALESCE(m.id, 0) DESC, c.title COLLATE NOCASE",
         )
         .fetch_all(&self.0)
         .await?;
-        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14), editable: r.get(15), closed_ms: r.get(16) }).collect())
+        Ok(rows.iter().map(|r| Conversation { id: r.get(0), account: r.get(1), key: r.get(2), kind: r.get(3), title: r.get(4), last_ms: r.get(5), last_text: r.get(6), unread: r.get(7), muted: r.get(8), avatar_ms: r.get(9), person: r.get(10), request: r.get(11), last_sender: r.get(12), admin: r.get(13), unread_mentions: r.get(14), editable: r.get(15), closed_ms: r.get(16), members: r.get(17) }).collect())
     }
 
     /// Notes whether the account is an administrator of a group. Returns whether that changed.

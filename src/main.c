@@ -1122,6 +1122,13 @@ static void avatar(app *a, gs_ui *ui, const gsc_conversation *c, gs_rect at, SDL
     picture_at(a, ui, at, behind, c->avatar_ms ? name : NULL, gsc_avatar, c->id, c->title, colour);
 }
 
+// How many are in a group, where that is known: it tells groups of one name apart.
+static const char *members_text(const gsc_conversation *c) {
+    static char text[32];
+    snprintf(text, sizeof text, c->members == 1 ? "%d member" : "%d members", c->members);
+    return text;
+}
+
 // What a search found, in place of the conversations: first the conversations and people whose
 // names hold the words, then each message that does, under its conversation's name. Choosing a
 // name opens that conversation, and choosing a message opens its conversation far enough back to
@@ -1145,7 +1152,7 @@ static void hit_list(app *a, gs_ui *ui, gs_rect r) {
             avatar(a, ui, c, gs_cut_left(&row, row.h), c->id == a->open ? s->raised : s->background);
             gs_cut_left(&row, 8), row.y -= 4, row.h += 8;
             gs_ui_text(ui, gs_cut_top(&row, row.h / 2), c->title, s->text_px, s->text, -1);
-            gs_ui_text(ui, row, c->kind == GSC_GROUP ? "group" : "person", s->small_px, s->muted, -1);
+            gs_ui_text(ui, row, c->members ? members_text(c) : c->kind == GSC_GROUP ? "group" : "person", s->small_px, s->muted, -1);
             continue;
         }
         const gsc_hit *h = &a->hits[i - names];
@@ -1179,6 +1186,13 @@ static void hit_list(app *a, gs_ui *ui, gs_rect r) {
 // Narrower than this, the window shows the list or one conversation, filling it, with a way back.
 #define NARROW 560
 
+// Resting on a conversation in the list says its name, which its picture alone or a cut line does not, and its members.
+static void conversation_tip(gs_ui *ui, const gsc_conversation *c, gs_rect row) {
+    char tip[300];
+    snprintf(tip, sizeof tip, c->members ? "%s, %s" : "%s", c->title, members_text(c));
+    gs_ui_tooltip(ui, row, tip);
+}
+
 // A muted conversation shows no count of its unread messages and its name is not lit; its row is
 // greyed, by what is behind it drawn over it in part.
 static void grey_muted(gs_ui *ui, const gsc_conversation *c, gs_rect row, SDL_FColor behind) {
@@ -1200,6 +1214,7 @@ static void conversation_icons(app *a, gs_ui *ui, gs_rect r) {
         if (c->id == a->open) gs_ui_fill(ui, row, behind);
         avatar(a, ui, c, gs_inset(row, 8), behind);
         grey_muted(ui, c, row, behind);
+        conversation_tip(ui, c, row);
         if (!c->unread || c->muted) continue;
         char count[16];
         snprintf(count, sizeof count, c->unread > 99 ? "99+" : "%d", c->unread);
@@ -1258,6 +1273,7 @@ static void conversation_list(app *a, gs_ui *ui, gs_rect r) {
             if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
         gs_ui_text(ui, row, preview, s->small_px, s->muted, -1);
         grey_muted(ui, c, whole, behind);
+        conversation_tip(ui, c, whole);
     }
     gs_ui_clip(ui, NULL);
     gs_ui_list_end(ui);
@@ -2430,8 +2446,9 @@ static void message_view(app *a, gs_ui *ui, gs_rect r) {
         // and above them its name and picture can be changed where the group allows it.
         if (c->kind == GSC_GROUP) {
             gs_cut_right(&bar, 8);
-            gs_rect button = gs_cut_right(&bar, 100);
-            if (gs_ui_button(ui, button, "Members")) a->members_open = !a->members_open, a->removing = -1;
+            const char *label = c->members ? members_text(c) : "Members";
+            gs_rect button = gs_cut_right(&bar, gs_ui_text_width(ui, label, s->text_px) + 24);
+            if (gs_ui_button(ui, button, label)) a->members_open = !a->members_open, a->removing = -1;
             a->members_button = button;
             float width = 320;
             // (with a line under them, for one who does not administer it, saying why they cannot be removed)

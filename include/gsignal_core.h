@@ -84,6 +84,7 @@ typedef struct {
     int unread_mentions;    // of the unread messages, those that name the account (on IRC, its nick)
     bool editable;          // a group that lets the account change its name and picture
     int64_t closed_ms;      // when the user closed it, which takes it off the list; 0 while it is open
+    int members;            // how many are in a group, the account among them; 0 where that is not known, as on IRC
 } gsc_conversation;
 
 // Conversations, newest first; those without messages follow, by title. Writes up to max and
