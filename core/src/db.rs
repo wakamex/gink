@@ -1146,9 +1146,10 @@ impl Db {
     }
 
     /// A sending failed. After `tries` of them the message stops being tried until the user asks.
-    pub async fn send_failed(&self, message: i64, tries: i64) -> sqlx::Result<()> {
-        sqlx::query("UPDATE messages SET attempts = attempts + 1, unsent = CASE WHEN attempts + 1 >= ?2 THEN 2 ELSE 1 END WHERE id = ?1").bind(message).bind(tries).execute(&self.0).await?;
-        Ok(())
+    /// Returns whether it did.
+    pub async fn send_failed(&self, message: i64, tries: i64) -> sqlx::Result<bool> {
+        let given_up: Option<bool> = sqlx::query_scalar("UPDATE messages SET attempts = attempts + 1, unsent = CASE WHEN attempts + 1 >= ?2 THEN 2 ELSE 1 END WHERE id = ?1 RETURNING unsent = 2").bind(message).bind(tries).fetch_optional(&self.0).await?;
+        Ok(given_up.unwrap_or(true))
     }
 
     /// Holds a waiting message until the user says to send it: the safety number of someone it goes to changed.

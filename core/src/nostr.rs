@@ -207,6 +207,28 @@ struct Underway {
     rumors: Vec<UnsignedEvent>,
     left: Vec<PublicKey>,
     reached: usize,
+    /// Which relays took which rumor's copy for whom: they are not given it again.
+    took: HashSet<(Option<EventId>, PublicKey, RelayUrl)>,
+}
+
+/// Something that failed, and is left alone until a time that is further off after each failure.
+struct Later {
+    until: Instant,
+    times: u32,
+    error: String,
+}
+
+impl Later {
+    fn after(before: Option<&Self>, error: String) -> Self {
+        let times = before.map_or(0, |b| b.times) + 1;
+        Self { until: Instant::now() + STALE.min(RETRY * (1 << (times - 1).min(10))), times, error }
+    }
+}
+
+/// Whether a relay refused because it was given too much, and not for what it was given.
+fn wants_less(error: &str) -> bool {
+    let error = error.to_lowercase();
+    error.starts_with("rate-limited:") || ["banned", "rate-limit", "rate limit", "too many"].iter().any(|said| error.contains(said))
 }
 
 struct Backend {
@@ -219,6 +241,10 @@ struct Backend {
     client: Client,
     people: RefCell<HashMap<PublicKey, Person>>,
     underway: RefCell<HashMap<Sending, Underway>>,
+    /// What failed to be sent and is to be tried again.
+    later: RefCell<HashMap<Sending, Later>>,
+    /// Relays that said they are given too much.
+    resting: RefCell<HashMap<RelayUrl, Later>>,
     /// The wraps opened already, which several relays hold and give again.
     opened: RefCell<HashSet<EventId>>,
     /// Told when messages wait to be sent.
@@ -478,6 +504,8 @@ impl Backend {
             client,
             people: RefCell::default(),
             underway: RefCell::default(),
+            later: RefCell::default(),
+            resting: RefCell::default(),
             opened: RefCell::default(),
             flush: Notify::new(),
             names: Notify::new(),
@@ -964,6 +992,9 @@ impl Backend {
             let profile = newest.get(&(person, Kind::Metadata));
             let picture = profile.map(|p| profile_picture(&p.content)).or_else(|| self.people.borrow().get(&person)?.picture.clone());
             let name = profile.and_then(|profile| profile_name(&profile.content));
+            if relays != self.relays_of(&person) {
+                self.try_now(&person);
+            }
             self.people.borrow_mut().insert(person, Person { relays, asked: Instant::now(), wanting: name.is_none(), picture });
             if let Some(name) = name {
                 names.push((person.to_hex(), name));
@@ -1156,7 +1187,28 @@ impl Backend {
         Err(sent.failed.into_iter().map(|(url, error)| format!("{url}: {}", clean(&error, 200))).collect::<Vec<_>>().join("; "))
     }
 
-    /// Sends what waits in the database, now and whenever told, and again a while after a failure.
+    /// What failed and is for this person need not wait longer: they have other relays now.
+    fn try_now(&self, person: &PublicKey) {
+        let underway = self.underway.borrow();
+        self.later.borrow_mut().retain(|sending, _| !underway.get(sending).is_some_and(|u| u.left.contains(person)));
+        self.flush.notify_one();
+    }
+
+    /// Notes when to try again what failed now, and looks for other relays of those it did not reach.
+    fn put_off(&self, sending: Sending, error: &str) {
+        let mut later = self.later.borrow_mut();
+        let next = Later::after(later.get(&sending), error.to_owned());
+        later.insert(sending, next);
+        self.names.notify_one();
+    }
+
+    /// What went wrong with this the last time, when it is not yet to be tried again.
+    fn not_yet(&self, sending: Sending) -> Option<String> {
+        self.later.borrow().get(&sending).filter(|later| later.until > Instant::now()).map(|later| later.error.clone())
+    }
+
+    /// Sends what waits in the database, now and whenever told, and again a while after a failure:
+    /// what failed waits for a time of its own, whatever else is sent meanwhile.
     async fn keep_sending(self: Rc<Self>) {
         let mut failures = 0;
         loop {
@@ -1165,6 +1217,8 @@ impl Backend {
                 Err(error) => (failures, _) = (failures + 1, self.trouble.replace(error)),
             }
             let again = if failures == 0 { STALE } else { Duration::from_secs(10 << failures.min(5)) };
+            let next = self.later.borrow().values().map(|later| later.until.saturating_duration_since(Instant::now()).max(Duration::from_secs(1))).min();
+            let again = again.min(next.unwrap_or(STALE));
             tokio::select! {
                 _ = self.flush.notified() => {},
                 _ = tokio::time::sleep(again) => {},
@@ -1176,10 +1230,20 @@ impl Backend {
         let (db, account) = (&self.shared.db, self.account);
         let mut trouble = Ok(());
         let nowhere = |what: &str, missed: Vec<String>| Err(format!("{what} did not go to {}: no relays are published for messages to them", missed.join(", ")));
-        for waiting in db.waiting(account).await.map_err(text)? {
+        let (messages, changes) = (db.waiting(account).await.map_err(text)?, db.changes(account).await.map_err(text)?);
+        // (what the user dropped meanwhile is not waited for)
+        let wanted: HashSet<Sending> = messages.iter().map(|m| Sending::Message(m.id)).chain(changes.iter().map(|c| Sending::Change(c.0))).collect();
+        self.later.borrow_mut().retain(|sending, _| wanted.contains(sending));
+        for waiting in messages {
             let (message, conversation) = (waiting.id, waiting.conversation);
+            let sending = Sending::Message(message);
+            if let Some(error) = self.not_yet(sending) {
+                trouble = Err(error);
+                continue;
+            }
             match self.send_message(&waiting).await {
                 Ok(missed) => {
+                    self.later.borrow_mut().remove(&sending);
                     db.mark_sent(message, 0, now_ms()).await.map_err(text)?;
                     if !missed.is_empty() {
                         trouble = nowhere("a message", missed);
@@ -1188,7 +1252,10 @@ impl Backend {
                 Err(Failed::Offline(error)) => trouble = Err(error),
                 Err(Failed::Now(error)) => {
                     crate::log::line(&format!("nostr: a message was not sent: {error}"));
-                    db.send_failed(message, TRIES).await.map_err(text)?;
+                    self.put_off(sending, &error);
+                    if db.send_failed(message, TRIES).await.map_err(text)? {
+                        self.later.borrow_mut().remove(&sending);
+                    }
                     trouble = Err(error);
                 },
                 Err(Failed::ForGood(error)) => {
@@ -1198,7 +1265,12 @@ impl Backend {
             }
             self.shared.push(Event::MessageChanged { account, conversation, message });
         }
-        for (id, message, what, value) in db.changes(account).await.map_err(text)? {
+        for (id, message, what, value) in changes {
+            let sending = Sending::Change(id);
+            if let Some(error) = self.not_yet(sending) {
+                trouble = Err(error);
+                continue;
+            }
             // (reactions are the one change the window offers here)
             let sent = if what == 0 { self.send_reaction(id, message, &value).await } else { Ok(vec![]) };
             let done = match sent {
@@ -1208,6 +1280,7 @@ impl Backend {
                     None
                 },
                 Err(Failed::Now(error)) => {
+                    self.put_off(sending, &error);
                     trouble = Err(error);
                     Some((false, TRIES))
                 },
@@ -1217,7 +1290,9 @@ impl Backend {
                 },
             };
             if let Some((sent, tries)) = done {
-                db.change_done(id, sent, tries).await.map_err(text)?;
+                if db.change_done(id, sent, tries).await.map_err(text)? || sent {
+                    self.later.borrow_mut().remove(&sending);
+                }
             }
             if let Some(target) = db.message(message).await.map_err(text)? {
                 self.shared.push(Event::MessageChanged { account, conversation: target.conversation, message });
@@ -1262,7 +1337,7 @@ impl Backend {
             }
             let others = self.others_in(target.conversation, &key, kind).await.map_err(Failed::Now)?;
             let reached = usize::from(others.is_empty());
-            self.underway.borrow_mut().insert(sending, Underway { rumors, left: others.into_iter().chain([me]).collect(), reached });
+            self.underway.borrow_mut().insert(sending, Underway { rumors, left: others.into_iter().chain([me]).collect(), reached, took: HashSet::new() });
         }
         let rumors = self.underway.borrow().get(&sending).map(|u| u.rumors.clone()).unwrap_or_default();
         let missed = self.send(sending).await?;
@@ -1287,7 +1362,7 @@ impl Backend {
                 let mut taken = Ok(true);
                 for rumor in rumors {
                     if taken == Ok(true) {
-                        taken = self.send_copy(person, rumor.clone()).await;
+                        taken = self.send_copy(sending, person, rumor.clone()).await;
                     }
                 }
                 (*person, taken)
@@ -1308,11 +1383,13 @@ impl Backend {
                     if let Some(p) = self.people.borrow_mut().get_mut(&person) {
                         p.wanting = true;
                     }
-                    self.names.notify_one();
                     let name = db.person_name(self.account, &person.to_hex()).await.map_err(|e| Failed::Now(text(e)))?;
                     match result {
                         Err(error) => failed = Some(if person == self.me() { format!("the account's own relays did not take its copy: {error}") } else { format!("{name} was not reached: {error}") }),
-                        _ => nowhere.push(name),
+                        _ => {
+                            self.names.notify_one();
+                            nowhere.push(name);
+                        },
                     }
                 },
             }
@@ -1396,7 +1473,7 @@ impl Backend {
         if self.accept(waiting.conversation, &others).await? {
             self.shared.push(Event::Conversations);
         }
-        Ok(Underway { rumors: vec![rumor], left: others.into_iter().chain([me]).collect(), reached: usize::from(waiting.key == me.to_hex()) })
+        Ok(Underway { rumors: vec![rumor], left: others.into_iter().chain([me]).collect(), reached: usize::from(waiting.key == me.to_hex()), took: HashSet::new() })
     }
 
     /// Fetches the files that wait, now and whenever told, and again a while after a failure.
@@ -1480,11 +1557,28 @@ impl Backend {
         }
     }
 
-    /// Puts a person's copy on their relays. Returns false when they publish none.
-    async fn send_copy(&self, person: &PublicKey, rumor: UnsignedEvent) -> Result<bool, String> {
-        let relays = if *person == self.me() { self.inbox.borrow().clone() } else { self.relays_of(person) };
+    /// Puts a person's copy on those of their relays that do not have it and do not rest. Returns
+    /// false when they publish none.
+    async fn send_copy(&self, sending: Sending, person: &PublicKey, rumor: UnsignedEvent) -> Result<bool, String> {
+        let mut relays = if *person == self.me() { self.inbox.borrow().clone() } else { self.relays_of(person) };
         if relays.is_empty() {
             return Ok(false);
+        }
+        let of = |url: &RelayUrl| (rumor.id, *person, url.clone());
+        let took: Vec<RelayUrl> = self.underway.borrow().get(&sending).map_or(vec![], |u| relays.iter().filter(|url| u.took.contains(&of(url))).cloned().collect());
+        if took.iter().any(keeps) {
+            return Ok(true);
+        }
+        let lost = |url: &RelayUrl| format!("only {url} took it, which loses private messages");
+        let mut rests = None;
+        relays.retain(|url| {
+            let resting = self.resting.borrow();
+            let rest = resting.get(url).filter(|rest| rest.until > Instant::now());
+            rests = rests.take().or(rest.map(|rest| format!("{url}: {}", rest.error)));
+            rest.is_none() && !took.contains(url)
+        });
+        if relays.is_empty() {
+            return Err(rests.or(took.first().map(lost)).unwrap_or_default());
         }
         self.reach(&relays, false).await;
         // (when none was connected yet, the others are given a moment after the first)
@@ -1503,11 +1597,22 @@ impl Backend {
         if up.is_empty() {
             return Err("none of their relays can be reached".into());
         }
+        let keys: Vec<_> = up.iter().map(|relay| of(relay.url())).collect();
         let wrap = GiftWrapBuilder::new(*person, rumor).finalize(&self.keys).map_err(text)?;
         let sent = self.client.send_event(&wrap).to(up.iter().map(|relay| relay.url().clone())).ok_timeout(ANSWER).await.map_err(text)?;
+        if let Some(u) = self.underway.borrow_mut().get_mut(&sending) {
+            u.took.extend(keys.into_iter().filter(|(.., url)| sent.success.contains_key(url)));
+        }
+        let mut resting = self.resting.borrow_mut();
+        resting.retain(|url, _| !sent.success.contains_key(url));
+        for (url, error) in sent.failed.iter().filter(|(_, error)| wants_less(error)) {
+            let rest = Later::after(resting.get(url), clean(error, 200));
+            crate::log::line(&format!("nostr: {url} is given nothing for {} s: {}", rest.until.saturating_duration_since(Instant::now()).as_secs() + 1, rest.error));
+            resting.insert(url.clone(), rest);
+        }
         if !sent.success.keys().any(|url| keeps(url)) {
-            if let Some(url) = sent.success.keys().next() {
-                return Err(format!("only {url} took it, which loses private messages"));
+            if let Some(url) = sent.success.keys().next().or(took.first()) {
+                return Err(lost(url));
             }
             return Err(sent.failed.into_iter().map(|(url, error)| format!("{url}: {}", clean(&error, 200))).collect::<Vec<_>>().join("; "));
         }
@@ -1527,7 +1632,7 @@ mod tests {
     use super::*;
     use crate::db::Db;
     use crate::shared::{Status, Wake};
-    use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, RateLimit};
+    use nostr_sdk::local_relay::{LocalRelay, LocalRelayBuilder, RateLimit, WritePolicy, WritePolicyResult};
 
     #[test]
     fn a_key_signs_in_and_a_wrong_one_is_not_repeated() {
@@ -2113,10 +2218,52 @@ mod tests {
         tokio::time::sleep(SOON * 2).await;
         bob.publish(EventBuilder::new(Kind::InboxRelays, "").tag(Tag::parse(["relay", &url]).unwrap()).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + 10))).await;
         until("the failure", async || !account.state().1.is_empty()).await;
-        tokio::time::sleep(SOON).await;
-        account.commands.send(Command::Flush).ok().unwrap();
+        // (it is sent there once found, without waiting for the next try)
         until("the message at Bob's", async || bob.got().await.iter().any(|r| r.content == "hello Bob")).await;
         until("sent", async || account.shared.db.message_shown(id).await.unwrap().unwrap().1.status == 0).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Refuses every message as a relay does that was given too many, and counts them.
+    #[derive(Debug, Clone, Default)]
+    struct Full(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl WritePolicy for Full {
+        fn admit_event<'a>(&'a self, _: &'a Signed, _: &'a std::net::SocketAddr) -> std::pin::Pin<Box<dyn Future<Output = WritePolicyResult> + Send + 'a>> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Box::pin(async { WritePolicyResult::Reject { prefix: nostr::message::MachineReadablePrefix::RateLimited, message: "you are noting too much".into(), status: false } })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_relay_that_was_given_too_much_is_left_alone() {
+        assert!(wants_less("rate-limited: you are noting too much") && wants_less("banned: too many rate-limit violations, try again later"));
+        assert!(!wants_less("blocked: not on the list") && !wants_less("auth-required: sign in first"));
+        let (_relay, url) = relay().await;
+        let (full, dir) = (Full::default(), folder("full"));
+        let refusing = LocalRelayBuilder::default().write_policy(full.clone()).build();
+        refusing.run().await.unwrap();
+        let reads_at = |url: &str, later_s: u64| EventBuilder::new(Kind::InboxRelays, "").tag(Tag::parse(["relay", url]).unwrap()).custom_created_at(Timestamp::from(Timestamp::now().as_secs() + later_s));
+        let bob = Peer::new(&url, "Bob").await;
+        bob.publish(reads_at(refusing.url().await.as_str(), 5)).await;
+        let keys = Keys::generate();
+        let account = Account::start(&dir, &format!("{} {url}", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        bob.write(&[keys.public_key()], "write to me", Timestamp::now().as_secs(), &[]).await;
+        until("Bob's message", async || account.texts("Bob").await == ["write to me"]).await;
+        for text in ["one", "two", "three"] {
+            account.say("Bob", text, None).await;
+            until("the refusal", async || account.state().1.contains("noting too much")).await;
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        assert_eq!(full.0.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Once Bob reads elsewhere too, all of it goes there, and nothing more to the one that refused.
+        bob.publish(reads_at(&url, 10)).await;
+        tokio::time::sleep(SOON).await;
+        account.say("Bob", "four", None).await;
+        until("all at Bob's", async || bob.got().await.len() == 4).await;
+        until("no trouble left", async || account.state().1.is_empty()).await;
+        assert_eq!(full.0.load(std::sync::atomic::Ordering::Relaxed), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
