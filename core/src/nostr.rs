@@ -2224,6 +2224,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn messages_come_from_a_relay_that_gives_them_only_to_whom_they_are_for() {
+        let relay = LocalRelayBuilder::default().auth_dm(true).build();
+        relay.run().await.unwrap();
+        let (url, dir) = (relay.url().await.to_string(), folder("sign-in"));
+        let bob = Peer::new(&url, "Bob").await;
+        let keys = Keys::generate();
+        let me = keys.public_key();
+        let at_s = Timestamp::now().as_secs();
+        bob.write(&[me], "written before", at_s - 60, &[]).await;
+        // (somebody not signed in is refused, so the relay does ask for it)
+        assert!(bob.client.fetch_events(Filter::new().kind(Kind::GiftWrap).pubkey(me)).await.is_ok_and(|got| got.is_empty()));
+        let account = Account::start(&dir, &format!("{} {url}", keys.secret_key().to_secret_hex())).await;
+        account.online().await;
+        until("what was there already", async || account.texts("Bob").await == ["written before"]).await;
+        bob.write(&[me], "written after", at_s, &[]).await;
+        until("what came while connected", async || account.texts("Bob").await == ["written before", "written after"]).await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Refuses every message as a relay does that was given too many, and counts them.
     #[derive(Debug, Clone, Default)]
     struct Full(Arc<std::sync::atomic::AtomicUsize>);
