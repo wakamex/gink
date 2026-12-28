@@ -50,6 +50,10 @@ fn forget_keys(path: &Path) {
     }
 }
 
+/// What the Signal library calls an error each time a group is told that the user types: it looks for a
+/// copy for the user's other devices, and only messages and edits have one.
+const TYPING: &str = "could not create sync message from a group message";
+
 /// Adds a line, with the time in UTC before it.
 pub fn line(text: &str) {
     let text = &key_in(text).map_or_else(|| text.to_owned(), |at| format!("{}(the key, left out)", &text[..at]));
@@ -111,6 +115,9 @@ impl tracing::Subscriber for Warnings {
         }
         let mut fields = Fields(String::new());
         event.record(&mut fields);
+        if fields.0 == TYPING {
+            return;
+        }
         line(&format!("{} {}: {}", event.metadata().level(), event.metadata().target(), fields.0));
     }
 }
